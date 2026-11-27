@@ -209,32 +209,46 @@ deadline is the bound.
 
 ### Cancellation
 
-A request ends early for five reasons: the client disconnected, its deadline passed, the
-server is stopping, the event channel overflowed, or someone cancelled it from the UI. All
-five set one flag on the job. On the lane the flag is read:
+A request ends early for six reasons: the client disconnected, its deadline passed, the
+server is stopping, the event channel overflowed, someone cancelled it from the UI, or the
+phone reached the thermal level that cancels running work (`cancelRunningAt`, CRITICAL by
+default; SEVERE only stops admission). Overflow and heat can only end the running request;
+the other four end a queued one too. All six mark the job the same way. Stopping also fails
+everything still queued at once, and gives the running job a grace period before marking
+it. On the lane the mark is read:
 
 - before a queued job starts, so a job cancelled while waiting costs nothing;
-- between prefill pieces (a piece is about 200 tokens, so that is the interrupt latency
-  during a long prompt; a prefill call cannot be stopped mid-call);
-- on every token callback, which then calls `session.stop()`.
+- between prefill pieces. On the generic text runner (XNNPACK and Vulkan exports) a long
+  prompt is fed in pieces of at most 800 characters (about 200 tokens, so that is the
+  interrupt latency during a long prompt), and at most the last 1,600 go to `generate`.
+  A prefill call cannot be stopped mid-call. Qualcomm's and MediaTek's runners split a
+  prompt into their own blocks, so on those there is no Kotlin-side piece to check between;
+- on every token callback.
 
-`session.stop()` is only ever called **from inside the token callback, on the lane**. It
-therefore can only reach the generation that is running, never a later job's; no
-cross-thread stop exists to race. (The 1.4.0 runner also clears its stop flag when its
-token loop starts, which is why a stop that lands before that point has to be re-issued
-from the callback; OpenWeights measured this.)
+`session.stop()` is only ever called **from inside the token callback, on the lane**, once
+the job is marked (or the output pipeline wants to stop), and again on every later callback.
+It therefore can only reach the generation that is running, never a later job's; no
+cross-thread stop exists to race. A stop cannot be sent ahead of time, during prefill say,
+because the runner clears its stop flag when its token loop starts, and it calls back once
+before that loop; so a stop issued before the loop, even from that first callback, is lost.
+Issuing it on every later callback makes it stick (OpenWeights found this on 1.4.0).
 
-What a flag cannot interrupt is a native call that never returns. An off-lane watchdog
+What a mark cannot interrupt is a native call that never returns. An off-lane watchdog
 checks that a cancelled job's lane returns within a grace period (default 30 s). If it does
-not, the engine reports `WEDGED`, stops admitting, and the platform restarts the process;
-it is never reported as a clean cancel.
+not, the engine reports `WEDGED`, stops admitting, and the Android service ends its process;
+`START_STICKY` asks Android to start it again, and whether it does is up to the OS (HyperOS
+does only with Autostart allowed). It is never reported as a clean cancel.
 
-For streaming requests a disconnect is noticed on the next write: once generating, SSE
-comments (`: prefilling`, which every SSE parser skips) go out every few seconds while no
-token has arrived, so a client that left is noticed during a long prefill too. A request
-that disconnects while still queued is noticed when it starts. For non-streaming requests
-the deadline is the backstop: Ktor does not surface a closed socket until something is
-written.
+A disconnect no longer waits for a write to fail: `HttpRequestLifecycle { cancelCallOnClose
+= true }` (installed in `Routes.kt`) cancels the call's handler when the client closes its
+connection, and the handler's cleanup marks its job `CLIENT_GONE`, whether the request is
+queued, prefilling or generating, streaming or not. A failed write still marks it too.
+Before that plugin, CIO said nothing until a write failed, and a client that left during a
+long prompt kept the lane busy for 37 s on the POCO (0.9 s after it, in the edge-case table
+below). `ServeHostTest.aClientThatHangsUpDuringAPromptFreesTheLane` guards this over a real
+socket and requires the lane to be free within 3 s (Ktor's `testApplication` has no socket
+to close). Once a stream is open, an SSE comment
+(`: working`, which every SSE parser skips) goes out every 5 s while no event has arrived.
 
 ## The sequence cache
 
