@@ -171,8 +171,7 @@ object PromptTemplates {
  * reasoning stays in the context instead of being dropped once a newer question arrives.
  */
 private object Qwen3Template : PromptTemplate {
-    /** ChatML's end-of-turn marker, which Qwen3 emits and nothing should show a user. */
-    override val stopMarkers: List<String> = listOf("<|im_end|>")
+    override val stopMarkers: List<String> = QWEN_ENDS
     override val supportsThinking: Boolean = true
 
     override fun render(messages: List<ChatMessage>, tools: List<ToolDefinition>, thinking: Boolean): String =
@@ -189,7 +188,7 @@ private object Qwen3Template : PromptTemplate {
 private object Qwen35Template : PromptTemplate {
     override fun toolCallText(calls: List<ToolCall>): String = ToolCallText.qwen35Xml(calls)
 
-    override val stopMarkers: List<String> = listOf(IM_END)
+    override val stopMarkers: List<String> = QWEN_ENDS
     override val supportsThinking: Boolean = true
 
     override fun render(messages: List<ChatMessage>, tools: List<ToolDefinition>, thinking: Boolean): String =
@@ -198,6 +197,14 @@ private object Qwen35Template : PromptTemplate {
 
 /** ChatML end-of-turn, shared by every family that speaks it. */
 private const val IM_END = "<|im_end|>"
+
+/**
+ * Qwen's: end of turn, and end of text, which Qwen3's and Qwen2.5's generation configs also
+ * list as an end. Qwen3 0.6B was seen ending a thought with `<|endoftext|>`; as ordinary text
+ * it reached the reasoning, and the reply never ended on a marker (2026-11-27). Matched as text,
+ * like every marker: a reply that spells it out in ordinary tokens ends there too.
+ */
+private val QWEN_ENDS = listOf(IM_END, "<|endoftext|>")
 
 /**
  * [SmolLm2Prompt] as a [PromptTemplate]. Tools are ignored because the format cannot
@@ -213,7 +220,7 @@ private object SmolLm2Template : PromptTemplate {
 
 /** [Qwen25Prompt] as a [PromptTemplate]. Verbatim by construction — see its own docs. */
 private object Qwen25Template : PromptTemplate {
-    override val stopMarkers: List<String> = listOf(IM_END)
+    override val stopMarkers: List<String> = QWEN_ENDS
 
     override fun render(messages: List<ChatMessage>, tools: List<ToolDefinition>, thinking: Boolean): String = Qwen25Prompt.render(messages, tools)
 }

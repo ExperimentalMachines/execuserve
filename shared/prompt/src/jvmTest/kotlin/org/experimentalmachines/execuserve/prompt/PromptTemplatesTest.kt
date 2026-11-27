@@ -51,6 +51,13 @@ class PromptTemplatesTest {
     }
 
     @Test
+    fun `Qwen families also end on end-of-text`() {
+        for (name in listOf("qwen3.pte", "react-native-executorch-qwen-2.5.pte", "Qwen3.5-2B-8da4w-2k.pte")) {
+            assertThat(PromptTemplates.forModel(name)!!.stopMarkers).containsAtLeast("<|im_end|>", "<|endoftext|>")
+        }
+    }
+
+    @Test
     fun `refuses families that merely look like supported ones`() {
         // A family with a template nobody transcribed. Guessing would produce a model
         // that answers slightly wrongly forever, which is the failure this refuses.
