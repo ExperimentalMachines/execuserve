@@ -221,6 +221,8 @@ fun CopyRow(
     extra: (@Composable () -> Unit)? = null,
     qr: Boolean = false,
     sensitive: Boolean = false,
+    /** Under the label: what the value is or may do. */
+    note: (@Composable () -> Unit)? = null,
 ) {
     val context = LocalContext.current
     var copied by remember(value) { mutableStateOf<Boolean?>(null) }
@@ -255,6 +257,7 @@ fun CopyRow(
         Column(Modifier.fillMaxWidth()) {
             Text(shown, style = style)
             if (label != null) Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            note?.invoke()
             FlowRow(Modifier.offset(x = -ACTION_INSET)) { actions() }
         }
     } else {
@@ -262,6 +265,7 @@ fun CopyRow(
             Column(Modifier.weight(1f)) {
                 Text(shown, style = style)
                 if (label != null) Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                note?.invoke()
             }
             actions()
         }

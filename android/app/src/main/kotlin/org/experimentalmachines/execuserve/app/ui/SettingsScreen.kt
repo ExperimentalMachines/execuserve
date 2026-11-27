@@ -9,10 +9,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -25,24 +28,31 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import org.experimentalmachines.execuserve.app.BuildConfig
 import org.experimentalmachines.execuserve.app.R
+import org.experimentalmachines.execuserve.engine.ModelEntry
 import org.experimentalmachines.execuserve.executorch.ExecuTorchRuntime
+import org.experimentalmachines.execuserve.host.CONSOLE_KEY
 import org.experimentalmachines.execuserve.host.Choices
 import org.experimentalmachines.execuserve.host.ServeHost
 import org.experimentalmachines.execuserve.host.ThemeMode
 import org.experimentalmachines.execuserve.host.ThinkingDefault
 import org.experimentalmachines.execuserve.host.WakePolicy
 import org.experimentalmachines.execuserve.server.ApiKey
+import org.experimentalmachines.execuserve.server.KeyPermissions
 
 @Composable
 fun SettingsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean) {
     val settings by model.settings.collectAsState()
     val server by model.server.collectAsState()
     val keys by model.keys.collectAsState()
+    val installed by model.installed.collectAsState()
     val current = settings ?: return
     val running = server as? ServeHost.State.Running
     val tones = LocalTones.current
@@ -82,7 +92,9 @@ fun SettingsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean) 
                 }
                 // The keys belong with the connection they open, not a card of their own.
                 Text(stringResource(R.string.settings_keys), Modifier.padding(top = Dimens.row), style = MaterialTheme.typography.titleSmall)
-                KeysPanel(keys, model::addKey, model::revokeKey)
+                // Warned while either the saved setting or the running server lets keyless apps in.
+                val keyless = current.openLoopback || running?.settings?.openLoopback == true
+                KeysPanel(keys, installed, keyless, model::addKey, model::revokeKey, model::setPermissions)
                 Expandable(stringResource(R.string.settings_advanced), stringResource(R.string.settings_advanced_summary)) {
                     TextRow(
                         stringResource(R.string.settings_hosts),
@@ -259,22 +271,36 @@ fun SettingsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean) 
 }
 
 @Composable
-private fun KeysPanel(keys: List<ApiKey>, onAdd: (String) -> Unit, onRevoke: (String) -> Unit) {
-    val context = LocalContext.current
+private fun KeysPanel(
+    keys: List<ApiKey>,
+    installed: List<ModelEntry>,
+    openLoopback: Boolean,
+    onAdd: (String) -> Unit,
+    onRevoke: (String) -> Unit,
+    onPermissions: (String, (KeyPermissions) -> KeyPermissions) -> Unit,
+) {
     // Inside the "API keys" expander already: a second card with the same title said it twice.
     Column(verticalArrangement = Arrangement.spacedBy(Dimens.row)) {
         Text(stringResource(R.string.settings_keys_note), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         keys.forEach { key ->
+            var editing by remember(key.id) { mutableStateOf(false) }
             CopyRow(
                 value = key.secret,
                 label = key.name,
                 shown = key.secret.take(KEY_HEAD) + "…" + key.secret.takeLast(KEY_TAIL),
                 qr = true,
                 sensitive = true,
+                note = { KeySummary(key.permissions, builtIn = key.name == CONSOLE_KEY) },
                 extra = {
+                    Action(
+                        stringResource(if (editing) R.string.key_permissions_done else R.string.key_permissions),
+                        onClick = { editing = !editing },
+                        modifier = Modifier.testTag("key_permissions:${key.name}"),
+                    )
                     if (keys.size > 1) Action(stringResource(R.string.action_revoke), onClick = { onRevoke(key.id) }, destructive = true)
                 },
             )
+            if (editing) PermissionsEditor(key.permissions, installed, openLoopback) { change -> onPermissions(key.id, change) }
         }
         var name by remember { mutableStateOf("") }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Dimens.row)) {
@@ -286,6 +312,81 @@ private fun KeysPanel(keys: List<ApiKey>, onAdd: (String) -> Unit, onRevoke: (St
                 }
             })
         }
+    }
+}
+
+/** What a key may do, in a line: its chat, and a pill when it may move what is in memory. */
+@Composable
+private fun KeySummary(permissions: KeyPermissions, builtIn: Boolean) {
+    val models = permissions.models
+    val chat = when {
+        !permissions.chat -> stringResource(R.string.key_can_watch)
+        models == null -> stringResource(R.string.key_can_chat_all)
+        models.isEmpty() -> stringResource(R.string.key_can_chat_none)
+        models.size == 1 -> stringResource(R.string.key_can_chat_one, models.first())
+        else -> pluralStringResource(R.plurals.key_can_chat_some, models.size, models.size)
+    }
+    Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Dimens.row)) {
+        Text(chat, style = MaterialTheme.typography.bodySmall)
+        if (permissions.loadUnload) Pill(stringResource(R.string.key_can_load), LocalTones.current.attention)
+    }
+    // Chat in this app asks with this key: limiting it limits that screen too.
+    if (builtIn) Text(stringResource(R.string.key_built_in), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+/**
+ * One key's permissions, saved as each is changed. Each control sends a change, applied to the
+ * permissions as stored, so a second tap before the first is saved cannot undo it. Turning
+ * "Every model" off starts from the models installed now, so the key loses nothing until a
+ * model is unticked.
+ */
+@Composable
+private fun PermissionsEditor(
+    permissions: KeyPermissions,
+    installed: List<ModelEntry>,
+    openLoopback: Boolean,
+    onChange: ((KeyPermissions) -> KeyPermissions) -> Unit,
+) {
+    Column(Modifier.padding(start = Dimens.row)) {
+        if (openLoopback) {
+            // A caller with no key at all may chat with every model, which undoes any limit here.
+            Text(stringResource(R.string.key_perm_open_loopback), style = MaterialTheme.typography.bodySmall, color = LocalTones.current.attention.color)
+        }
+        SwitchRow(stringResource(R.string.key_perm_chat), stringResource(R.string.key_perm_chat_note), permissions.chat) { on ->
+            onChange { it.copy(chat = on) }
+        }
+        SwitchRow(stringResource(R.string.key_perm_load), stringResource(R.string.key_perm_load_note), permissions.loadUnload) { on ->
+            onChange { it.copy(loadUnload = on) }
+        }
+        val chosen = permissions.models
+        SwitchRow(stringResource(R.string.key_perm_all_models), stringResource(R.string.key_perm_all_models_note), chosen == null) { every ->
+            val now = installed.map { it.id }.toSet()
+            onChange { it.copy(models = if (every) null else it.models ?: now) }
+        }
+        if (chosen != null) {
+            // Installed models, then any still allowed that are not installed, so one can be removed.
+            val ids = installed.map { it.id } + chosen.filter { id -> installed.none { it.id == id } }.sorted()
+            ids.forEach { id ->
+                val ticked = id in chosen
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = Dimens.touch)
+                        .toggleable(ticked, role = Role.Checkbox) { on ->
+                            // From the stored list; from every installed model if "Every model" was
+                            // turned on meanwhile, so an untick still takes that one model away.
+                            onChange { p -> p.copy(models = (p.models ?: installed.map { it.id }.toSet()).let { if (on) it + id else it - id }) }
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(ticked, onCheckedChange = null)
+                    Text(
+                        if (installed.any { it.id == id }) breakable(id) else stringResource(R.string.key_perm_not_installed, breakable(id)),
+                        Modifier.padding(start = Dimens.row),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+        }
+        Text(stringResource(R.string.key_perm_applies), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

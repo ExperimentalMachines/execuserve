@@ -56,6 +56,7 @@ internal suspend fun ApplicationCall.messages(ctx: ServerContext) = anthropic { 
  */
 internal suspend fun ApplicationCall.countTokens(ctx: ServerContext) = anthropic {
     val client = anthropicClient(ctx)
+    requireChat()
     val tree = readObject(ctx.settings.maxBodyBytes)
     // max_tokens is not part of a count request; the translation needs one.
     val request = decode<MessagesRequest>(tree).let { it.copy(maxTokens = it.maxTokens ?: 1) }
@@ -93,6 +94,7 @@ private suspend fun ApplicationCall.anthropic(block: suspend ApplicationCall.() 
 
 private suspend fun ApplicationCall.answerMessages(ctx: ServerContext) {
     val client = anthropicClient(ctx)
+    requireChat()
     val tree = readObject(ctx.settings.maxBodyBytes)
     val request = decode<MessagesRequest>(tree)
     val entry = resolveModel(ctx, request.model)

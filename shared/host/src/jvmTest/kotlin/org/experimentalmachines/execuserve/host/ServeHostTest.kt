@@ -18,6 +18,7 @@ import org.experimentalmachines.execuserve.engine.ModelEntry
 import org.experimentalmachines.execuserve.engine.ModelFiles
 import org.experimentalmachines.execuserve.server.ApiKey
 import org.experimentalmachines.execuserve.server.BindMode
+import org.experimentalmachines.execuserve.server.KeyPermissions
 import org.experimentalmachines.execuserve.testing.FakeRuntime
 import java.net.HttpURLConnection
 import java.net.ServerSocket
@@ -66,6 +67,23 @@ class ServeHostTest {
         assertIs<ServeHost.State.Stopped>(host.state.value)
         assertNull(host.engine)
         assertNull(host.status.first())
+    }
+
+    @Test
+    fun aPermissionShownAsChangedIsAlreadyEnforced() = runBlocking<Unit> {
+        host.start(onWedged = {})
+        fun unload() = (URI("http://127.0.0.1:$port/v1/execuserve/models/qwen3-1.7b/unload").toURL().openConnection() as HttpURLConnection).run {
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Authorization", "Bearer ${key.secret}")
+            outputStream.use { it.write("{}".toByteArray()) }
+            responseCode
+        }
+        assertEquals(200, unload())
+        store.keys.value = listOf(key.copy(permissions = KeyPermissions.CHAT))
+        // What an app shows comes from here; once it shows the change, requests are judged by it.
+        withTimeout(5_000) { host.enforcedKeys.first { it.single().permissions == KeyPermissions.CHAT } }
+        assertEquals(403, unload())
     }
 
     @Test

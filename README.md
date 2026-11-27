@@ -132,13 +132,35 @@ adb, loads the model, and prints the base URL and the key.
 | `POST /apply-template` | The exact prompt a chat request renders to, without running it (llama.cpp's name) |
 | `GET /metrics` | Prometheus text: `execuserve_` counters, gauges, time to first token and request quantiles |
 | `GET /v1/execuserve/runs` | The caller's own run history as JSON with per-model summaries, or `?format=csv` |
-| `GET /v1/execuserve/status` | The lane, the queue, resident models, threads, the caller's recent requests; another key's running request shows its progress but not who sent it |
-| `POST /v1/execuserve/models/{id}/load` · `/unload` | Explicit residency |
+| `GET /v1/execuserve/status` | The lane, the queue, resident models, threads, the caller's recent requests and what its key may do (`permissions`); another key's running request shows its progress but not who sent it |
+| `POST /v1/execuserve/models/{id}/load` · `/unload` | Explicit residency, for keys allowed to ([below](#what-a-key-may-do)) |
 | `GET /health` | No key needed |
 
 The model, inference, status and residency routes are also served under `/models/{id}/`,
 scoped to one model ([below](#several-models-on-one-phone)); `/metrics` and the run history
 stay server-wide.
+
+### What a key may do
+
+Every app on the phone shares ExecuServe's models and memory, so each key carries
+permissions, set in **Settings → API keys → Permissions** and applied from its next request:
+
+| Permission | Allows | A new key |
+|---|---|---|
+| Chat | Chat Completions, Completions, Responses, Messages, `count_tokens`, `/apply-template` | on |
+| Load and unload models | `POST /v1/execuserve/models/{id}/load` and `/unload`, which act for every app: an unload makes another app's next request wait for a reload and lose its cache, and a load can push out its model | off |
+| Models | Every model (including ones installed later), or only those ticked. `/v1/models` lists only those; another is refused | every model |
+
+Any key let in may list its models and read status, its own runs and `/metrics`. A refusal is
+`403` with type `permission_error` and code `permission_denied` (a capability) or
+`model_not_permitted` (a model). A request still loads the model it asks for, as it must to
+answer, and with room for one model that pushes out another; limiting a key's models limits
+which ones it can bring in. It limits use, not sight: status still shows every model in memory.
+
+Keys made before permissions existed keep what they could do; browser keys start with Chat only. The
+`adb` key that `tools/execuserve` sets up starts with every permission, since it loads the
+model it serves, and keeps what you set on later starts. With open loopback on, an app that
+sends no key may chat with every model, which no key's limits can stop; the editor says so.
 
 | Parameters | |
 |---|---|

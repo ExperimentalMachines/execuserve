@@ -30,6 +30,8 @@
     <string name="npu_mediatek_refused">This tablet\'s NPU cannot run MediaTek builds. Try the same model\'s CPU build; it does not need the NPU.</string>
     <string name="dictation_unavailable">This tablet has no offline speech recognition, and ExecuServe will not use the online kind.</string>
     <string name="memory_wont_fit">More than this tablet can spare (%1$s): it won\'t load. Try a smaller window.</string>
-    <string name="settings_open_loopback_note">Simpler to set up, but any app on this tablet could then use your models.</string>
+    <string name="settings_open_loopback_note">Simpler to set up, but any app on this tablet could then chat with your models. Without a key it cannot load or unload them.</string>
     <string name="settings_advanced_summary">Other names for this tablet, web apps, starting from other apps</string>
+    <string name="key_perm_load_note">Every app on this tablet shares what is in memory: an unload makes another app\'s next request wait for its model to load again, and a load can push out the model another app is using.</string>
+    <string name="key_perm_open_loopback">Apps on this tablet can skip the key (above): without one, any app may chat with every model, whatever this key allows.</string>
 </resources>

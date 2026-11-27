@@ -38,6 +38,7 @@ import org.experimentalmachines.execuserve.prompt.ToolDefinition
  */
 internal suspend fun ApplicationCall.responses(ctx: ServerContext) {
     val client = client(ctx)
+    requireChat()
     val tree = readObject(ctx.settings.maxBodyBytes)
     val request = decode<ResponsesRequest>(tree)
     refuseUnsupportedState(tree)

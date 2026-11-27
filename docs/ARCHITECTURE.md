@@ -387,7 +387,17 @@ first gate: a runtime overflow is still translated to `context_length_exceeded`.
   included: any app with `INTERNET` can reach `127.0.0.1`. Keys are named ("Open WebUI on
   the laptop"), issued and revoked from the app, compared in constant time, and are the
   client identity for per-client limits and the request log. Unauthenticated loopback is an
-  explicit opt-in.
+  explicit opt-in, and lets callers chat only.
+- **Permissions per key.** Models and memory are shared by every app, so a key's
+  `KeyPermissions` decide whether it may chat, whether it may load and unload (off for new
+  keys: an unload costs every other app using the model a reload and its cache), and which
+  models it may use. `client()` records them on the call when it admits the caller; reading
+  them before that is an error, not a default. The checks sit where every route already
+  passes: `requireChat()` in each generating handler, `requireLoadUnload()` before the
+  residency routes look up a model, and `requireModel()` inside `resolveModel()`, on the id an
+  alias or a model's endpoint resolved to. A request is judged when it is admitted: an edit
+  applies from the key's next request, not to one already queued or running. The host's live
+  key list has one writer, the store's collector, so a start cannot put back an older list.
 - **Host check.** Requests whose `Host` is not a loopback name, one of the phone's own
   addresses or its mDNS name are refused. That defeats DNS rebinding, where a web page in
   the phone's browser rebinds its own hostname to `127.0.0.1` and is then same-origin with
@@ -478,7 +488,8 @@ CLI offers all three in every request, and refusing them made the server unusabl
 
 Errors use OpenAI's shape. Status codes: 400 `invalid_request_error`
 (`context_length_exceeded`, `unsupported_parameter`, `previous_response_not_found`), 401
-`invalid_api_key`, 404 `model_not_found`, 413, 429 `rate_limit_exceeded` (a client over its
+`invalid_api_key`, 403 `permission_error` (`permission_denied`, `model_not_permitted`), 404
+`model_not_found`, 413, 429 `rate_limit_exceeded` (a client over its
 share), 503 `server_overloaded` (the server full, too hot, stopping), 500. The Messages API
 answers the same statuses in Anthropic's error shape. Accepted
 and ignored: `top_p`, penalties, `seed`, `user`, `logit_bias`, because the runtime's sampler

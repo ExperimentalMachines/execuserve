@@ -17,7 +17,10 @@ enum class BindMode {
 data class ServerSettings(
     val port: Int = 8080,
     val bind: BindMode = BindMode.LOOPBACK,
-    /** Let loopback callers in without a key. Off by default: any app can reach loopback. */
+    /**
+     * Let loopback callers in without a key, with [KeyPermissions.CHAT]. Off by default: any
+     * app can reach loopback.
+     */
     val openLoopback: Boolean = false,
     /** Browser origins allowed by CORS; empty turns CORS off. */
     val corsOrigins: List<String> = emptyList(),
@@ -29,8 +32,39 @@ data class ServerSettings(
     val idleTimeoutSeconds: Int = 45,
 )
 
+/**
+ * What one key may do. Every key that is let in may list the models it may use, read the
+ * server's status and its own runs; these decide the rest.
+ *
+ * Models are shared by every app on the phone: a load can push out the model another app is
+ * using, and an unload makes its next request wait and lose its cache. [loadUnload] keeps a
+ * key from doing either on purpose. A request still loads the model it asks for, as it must to
+ * be answered, and that can push out another; [models] limits which models those are.
+ */
+data class KeyPermissions(
+    /** Ask for answers: Chat Completions, Completions, Responses, Messages, and their helpers. */
+    val chat: Boolean = true,
+    /** `POST /v1/execuserve/models/{id}/load` and `/unload`. */
+    val loadUnload: Boolean = false,
+    /** The model ids this key may use, or null for every model, including ones installed later. */
+    val models: Set<String>? = null,
+) {
+    fun allows(model: String): Boolean = models == null || model in models
+
+    companion object {
+        /** What every key could do before keys had permissions, and still can when made so. */
+        val FULL = KeyPermissions(chat = true, loadUnload = true)
+
+        /**
+         * A new key, a browser's, and a caller without a key: answers from every model, and no
+         * load or unload. Its requests still load the model they ask for.
+         */
+        val CHAT = KeyPermissions()
+    }
+}
+
 /** One issued key. [id] is stable and is the client's identity for limits and logs. */
-data class ApiKey(val id: String, val name: String, val secret: String)
+data class ApiKey(val id: String, val name: String, val secret: String, val permissions: KeyPermissions = KeyPermissions.FULL)
 
 /** Looks up the key a request presented. */
 fun interface KeyVerifier {

@@ -15,24 +15,13 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.Json
 import org.experimentalmachines.execuserve.host.HostSettings
 import org.experimentalmachines.execuserve.host.HostStore
 import org.experimentalmachines.execuserve.server.ApiKey
+import org.experimentalmachines.execuserve.server.KeyPermissions
 import java.security.SecureRandom
 
 private val Context.store: DataStore<Preferences> by preferencesDataStore(name = "settings")
-
-@Serializable
-private data class StoredKey(
-    val id: String,
-    val name: String,
-    val secret: String,
-    /** Made for a browser signed in by the phone's camera; only the newest [SettingsStore.BROWSER_KEYS] are kept once one signs in. */
-    val browser: Boolean = false,
-)
 
 /**
  * [HostSettings] and the API keys, in DataStore. A setting is stored only while it differs
@@ -57,21 +46,22 @@ class SettingsStore(private val context: Context) : HostStore {
 
     // Keys --------------------------------------------------------------------------------
 
-    override val keys: Flow<List<ApiKey>> = context.store.data.map { p -> decodeKeys(p[KEYS]) }
+    override val keys: Flow<List<ApiKey>> = context.store.data.map { p -> KeyCodec.decode(p[KEYS]) }
 
     override suspend fun ensureKeys(): List<ApiKey> {
         var result: List<ApiKey> = emptyList()
         context.store.edit { p ->
-            val existing = decodeKeys(p[KEYS])
-            result = existing.ifEmpty { listOf(newKey("Default")) }
-            if (existing.isEmpty()) p[KEYS] = encodeKeys(result)
+            val existing = KeyCodec.decode(p[KEYS])
+            result = existing.ifEmpty { listOf(newKey("Default", permissions = KeyPermissions.CHAT)) }
+            if (existing.isEmpty()) p[KEYS] = KeyCodec.encode(result, p[KEYS])
         }
         return result
     }
 
-    suspend fun addKey(name: String, secret: String? = null): ApiKey {
-        val key = newKey(name, secret)
-        context.store.edit { p -> p[KEYS] = encodeKeys(decodeKeys(p[KEYS]) + key, p[KEYS]) }
+    /** A new key for an app: it may chat with every model, and no more until it is given more. */
+    suspend fun addKey(name: String): ApiKey {
+        val key = newKey(name, permissions = KeyPermissions.CHAT)
+        context.store.edit { p -> p[KEYS] = KeyCodec.encode(KeyCodec.decode(p[KEYS]) + key, p[KEYS]) }
         return key
     }
 
@@ -80,11 +70,8 @@ class SettingsStore(private val context: Context) : HostStore {
      * has. Nothing else changes until the browser has it ([keepNewestBrowserKeys]).
      */
     suspend fun addBrowserKey(name: String): ApiKey {
-        val key = newKey(name)
-        context.store.edit { p ->
-            val stored = decodeStored(p[KEYS]) + StoredKey(key.id, key.name, key.secret, browser = true)
-            p[KEYS] = JSON.encodeToString(ListSerializer(StoredKey.serializer()), stored)
-        }
+        val key = newKey(name, permissions = KeyPermissions.CHAT)
+        context.store.edit { p -> p[KEYS] = KeyCodec.withBrowserKey(p[KEYS], key) }
         return key
     }
 
@@ -94,19 +81,27 @@ class SettingsStore(private val context: Context) : HostStore {
      * other way are never touched.
      */
     suspend fun keepNewestBrowserKeys() {
-        context.store.edit { p ->
-            val stored = decodeStored(p[KEYS])
-            val browsers = stored.filter { it.browser }
-            val dropped = browsers.take((browsers.size - BROWSER_KEYS).coerceAtLeast(0)).map { it.id }.toSet()
-            if (dropped.isNotEmpty()) p[KEYS] = JSON.encodeToString(ListSerializer(StoredKey.serializer()), stored.filterNot { it.id in dropped })
-        }
+        context.store.edit { p -> KeyCodec.keepingNewestBrowserKeys(p[KEYS], BROWSER_KEYS)?.let { p[KEYS] = it } }
     }
 
-    /** Replaces the key called [name] (the adb CLI's), or adds it. */
+    /**
+     * Sets the secret of the key called [name] (the adb CLI's, sent on every start), adding the
+     * key with every permission if there is none: the CLI loads the model it serves. An existing
+     * key keeps its permissions, so a start never undoes what the person set, and keeps its
+     * identity while its secret is unchanged.
+     */
     suspend fun putKey(name: String, secret: String) {
         context.store.edit { p ->
-            val rest = decodeKeys(p[KEYS]).filterNot { it.name == name }
-            p[KEYS] = encodeKeys(rest + newKey(name, secret), p[KEYS])
+            val all = KeyCodec.decode(p[KEYS])
+            val existing = all.firstOrNull { it.name == name }
+            val key = when {
+                existing == null -> newKey(name, secret, KeyPermissions.FULL)
+                existing.secret == secret -> existing
+                else -> newKey(name, secret, existing.permissions)
+            }
+            // In its place in the list, and the only key by that name.
+            val others = all.filterNot { it.name == name && it !== existing }
+            p[KEYS] = KeyCodec.encode(if (existing == null) others + key else others.map { if (it === existing) key else it }, p[KEYS])
         }
     }
 
@@ -115,18 +110,32 @@ class SettingsStore(private val context: Context) : HostStore {
      * one of [formerNames] is renamed and kept, so a rename never leaves an orphan behind.
      */
     suspend fun keyFor(name: String, formerNames: Set<String> = emptySet()): ApiKey {
-        val all = keys.first()
-        all.firstOrNull { it.name == name }?.let { return it }
-        all.firstOrNull { it.name in formerNames }?.let { old ->
-            val renamed = old.copy(name = name)
-            context.store.edit { p -> p[KEYS] = encodeKeys(decodeKeys(p[KEYS]).map { if (it.id == old.id) renamed else it }, p[KEYS]) }
-            return renamed
+        keys.first().firstOrNull { it.name == name }?.let { return it }
+        var found: ApiKey? = null
+        // Renamed inside the transaction, from the key as stored then, so a permission set
+        // meanwhile is kept.
+        context.store.edit { p ->
+            val all = KeyCodec.decode(p[KEYS])
+            found = all.firstOrNull { it.name == name } ?: all.firstOrNull { it.name in formerNames }?.copy(name = name)?.also { renamed ->
+                p[KEYS] = KeyCodec.encode(all.map { if (it.id == renamed.id) renamed else it }, p[KEYS])
+            }
         }
-        return addKey(name)
+        return found ?: addKey(name)
+    }
+
+    /**
+     * Applies [change] to the key's permissions as stored when the edit runs, so two quick
+     * edits each change only what they meant to. Takes effect on the key's next request; one
+     * already admitted finishes.
+     */
+    suspend fun setPermissions(id: String, change: (KeyPermissions) -> KeyPermissions) {
+        context.store.edit { p ->
+            p[KEYS] = KeyCodec.encode(KeyCodec.decode(p[KEYS]).map { if (it.id == id) it.copy(permissions = change(it.permissions)) else it }, p[KEYS])
+        }
     }
 
     suspend fun revokeKey(id: String) {
-        context.store.edit { p -> p[KEYS] = encodeKeys(decodeKeys(p[KEYS]).filterNot { it.id == id }, p[KEYS]) }
+        context.store.edit { p -> p[KEYS] = KeyCodec.encode(KeyCodec.decode(p[KEYS]).filterNot { it.id == id }, p[KEYS]) }
     }
 
     /**
@@ -163,29 +172,12 @@ class SettingsStore(private val context: Context) : HostStore {
 
     suspend fun wasServing(): Boolean = context.store.data.first()[WAS_SERVING] ?: false
 
-    private fun newKey(name: String, secret: String? = null) = ApiKey(
+    private fun newKey(name: String, secret: String? = null, permissions: KeyPermissions) = ApiKey(
         id = randomToken(ID_CHARS),
         name = name.trim().ifEmpty { "Key" },
         secret = secret ?: ("es-" + randomToken(SECRET_CHARS)),
+        permissions = permissions,
     )
-
-    private fun decodeStored(raw: String?): List<StoredKey> = raw?.let {
-        runCatching { JSON.decodeFromString(ListSerializer(StoredKey.serializer()), it) }.getOrNull()
-    }.orEmpty()
-
-    private fun decodeKeys(raw: String?): List<ApiKey> = decodeStored(raw).map { ApiKey(it.id, it.name, it.secret) }
-
-    /**
-     * [keys] as stored, each keeping the browser mark it had in [before]: a rename or a revoke
-     * elsewhere must not turn a browser key into one that is never pruned.
-     */
-    private fun encodeKeys(keys: List<ApiKey>, before: String? = null): String {
-        val browsers = decodeStored(before).filter { it.browser }.map { it.id }.toSet()
-        return JSON.encodeToString(
-            ListSerializer(StoredKey.serializer()),
-            keys.map { StoredKey(it.id, it.name, it.secret, browser = it.id in browsers) },
-        )
-    }
 
     internal companion object {
         val DEFAULTS = HostSettings()
@@ -231,7 +223,6 @@ class SettingsStore(private val context: Context) : HostStore {
         const val ID_CHARS = 8
         const val SECRET_CHARS = 32
         const val ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
-        val JSON = Json { ignoreUnknownKeys = true }
         val random = SecureRandom()
 
         fun randomToken(length: Int) = buildString { repeat(length) { append(ALPHABET[random.nextInt(ALPHABET.length)]) } }

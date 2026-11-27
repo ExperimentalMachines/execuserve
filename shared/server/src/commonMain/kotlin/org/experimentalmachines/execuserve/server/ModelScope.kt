@@ -23,7 +23,9 @@ internal val ApplicationCall.routeParameters
         else -> error("Model routes require a routing call")
     }
 
-internal fun ApplicationCall.hostedModels(ctx: ServerContext): List<ModelEntry> = hostedModel(ctx)?.let(::listOf) ?: ctx.engine.installed()
+/** The models this route serves that the caller's key may use. */
+internal fun ApplicationCall.hostedModels(ctx: ServerContext): List<ModelEntry> =
+    (hostedModel(ctx)?.let(::listOf) ?: ctx.engine.installed()).filter { permissions.allows(it.id) }
 
 /** Resolve aliases before comparing, so a scoped endpoint accepts its model's aliases. */
 internal fun ApplicationCall.resolveModel(ctx: ServerContext, name: String, fromBody: Boolean = true): ModelEntry {
@@ -42,6 +44,8 @@ internal fun ApplicationCall.resolveModel(ctx: ServerContext, name: String, from
             "model_endpoint_mismatch",
         )
     }
+    // Checked on the id an alias or a model's endpoint resolved to, so no other name reaches it.
+    requireModel(entry.id)
     return entry
 }
 
@@ -69,6 +73,7 @@ internal fun ApplicationCall.statusBody(ctx: ServerContext, clientId: String): J
     return JsonObject(
         body + buildMap {
             put("scheduler_scope", JsonPrimitive("server"))
+            put("permissions", permissions.toJson())
             hostedModel(ctx)?.let { put("model_scope", JsonPrimitive(it.id)) }
         },
     )

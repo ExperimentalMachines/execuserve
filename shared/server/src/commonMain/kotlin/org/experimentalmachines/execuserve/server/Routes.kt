@@ -189,6 +189,7 @@ private fun Route.apiRoutes(ctx: ServerContext) {
     post("/v1/execuserve/models/{id}/load") {
         call.handle {
             val caller = client(ctx)
+            requireLoadUnload()
             val id = resolveModel(ctx, routeParameters["id"].orEmpty(), fromBody = false).id
             try {
                 ctx.engine.load(id)
@@ -201,6 +202,7 @@ private fun Route.apiRoutes(ctx: ServerContext) {
     post("/v1/execuserve/models/{id}/unload") {
         call.handle {
             val caller = client(ctx)
+            requireLoadUnload()
             ctx.engine.unload(resolveModel(ctx, routeParameters["id"].orEmpty(), fromBody = false).id)
             respondJson(statusBody(ctx, caller.id))
         }
@@ -213,6 +215,7 @@ private fun Route.apiRoutes(ctx: ServerContext) {
 
 private suspend fun ApplicationCall.chat(ctx: ServerContext) {
     val client = client(ctx)
+    requireChat()
     val tree = readObject(ctx.settings.maxBodyBytes)
     // The legacy function-calling fields would decode to nothing and the reply would ignore
     // them: refused, with the field that replaced them.
@@ -245,6 +248,7 @@ private suspend fun ApplicationCall.chat(ctx: ServerContext) {
  */
 private suspend fun ApplicationCall.applyTemplate(ctx: ServerContext) {
     val client = client(ctx)
+    requireChat()
     val tree = readObject(ctx.settings.maxBodyBytes)
     val request = decode<ChatCompletionRequest>(tree)
     val entry = resolveModel(ctx, request.model)
@@ -265,6 +269,7 @@ private suspend fun ApplicationCall.applyTemplate(ctx: ServerContext) {
 
 private suspend fun ApplicationCall.completion(ctx: ServerContext) {
     val client = client(ctx)
+    requireChat()
     val tree = readObject(ctx.settings.maxBodyBytes)
     val request = decode<CompletionRequest>(tree)
     val generation = Translate.completion(request, client)
@@ -497,26 +502,31 @@ private class CompletionStream(private val id: String, private val created: Long
 // ----------------------------------------------------------------------------------------
 
 /**
- * Who is calling. A presented key must be valid, whatever the address; no key is accepted
- * only from loopback, and only when the user opened loopback.
+ * Who is calling, with what its key may do ([permissions]). A presented key must be valid,
+ * whatever the address; no key is accepted only from loopback, only when the user opened
+ * loopback, and then only to chat.
  */
 internal fun ApplicationCall.client(ctx: ServerContext): ClientId {
     // Anthropic's SDKs send the key as x-api-key on every route, /v1/models included.
     request.headers[API_KEY_HEADER]?.let { presented ->
-        val key = ctx.keys.verify(presented.trim()) ?: throw ApiError.unauthorized()
-        return ClientId("key:${key.id}", key.name)
+        return admit(ctx.keys.verify(presented.trim()) ?: throw ApiError.unauthorized())
     }
     val header = request.headers[HttpHeaders.Authorization]
     if (header != null) {
         val token = header.takeIf { it.startsWith("Bearer ", ignoreCase = true) }?.substring(BEARER.length)?.trim()
             ?: throw ApiError.unauthorized()
-        val key = ctx.keys.verify(token) ?: throw ApiError.unauthorized()
-        return ClientId("key:${key.id}", key.name)
+        return admit(ctx.keys.verify(token) ?: throw ApiError.unauthorized())
     }
     if (ctx.settings.openLoopback && isLoopbackPeer(request.local.remoteAddress)) {
+        grant(KeyPermissions.CHAT)
         return ClientId("loopback", "local app")
     }
     throw ApiError.unauthorized()
+}
+
+private fun ApplicationCall.admit(key: ApiKey): ClientId {
+    grant(key.permissions)
+    return ClientId("key:${key.id}", key.name)
 }
 
 /** Anthropic's header for the API key. */

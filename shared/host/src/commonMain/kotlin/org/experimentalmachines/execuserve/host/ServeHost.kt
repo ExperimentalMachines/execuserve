@@ -11,6 +11,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -144,9 +146,19 @@ class ServeHost(
     /** The threads the runtime computes with, read after each model load; null until one loads. */
     val activeThreads: StateFlow<Int?> = _activeThreads.asStateFlow()
 
-    /** The keys as they are now: a key added or revoked applies to the next request. */
-    @Volatile private var keys: List<ApiKey> = emptyList()
-    private val liveKeys = KeyVerifier { presented -> StaticKeys(keys).verify(presented) }
+    /**
+     * The keys as they are now: a key added, revoked or given other permissions applies to the
+     * next request. Written only by the store's collector, so nothing older can land after a
+     * newer edit; null until the store's first value arrives.
+     */
+    private val keys = MutableStateFlow<List<ApiKey>?>(null)
+    private val liveKeys = KeyVerifier { presented -> StaticKeys(keys.value.orEmpty()).verify(presented) }
+
+    /**
+     * The keys the server checks requests against, as it checks them: an app shows these, not
+     * the store's, so an edit appears only once requests are judged by it.
+     */
+    val enforcedKeys: StateFlow<List<ApiKey>> = keys.map { it.orEmpty() }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     @Volatile private var hostCache: Pair<Long, Set<String>> = 0L to emptySet()
 
@@ -168,14 +180,17 @@ class ServeHost(
     }
 
     init {
-        scope.launch { store.keys.collect { keys = it } }
+        scope.launch { store.keys.collect { keys.value = it } }
     }
 
     suspend fun start(onWedged: () -> Unit) = lock.withLock {
         if (_state.value is State.Running) return@withLock
         _state.value = State.Starting
         val current = store.settings.first()
-        keys = store.ensureKeys()
+        // Made if there are none, then awaited from the collector rather than assigned here: a
+        // list read now could be older than an edit the collector has already published.
+        store.ensureKeys()
+        keys.first { !it.isNullOrEmpty() }
         models.rescan()
         val dispatcher = platform.lane()
         val child = CoroutineScope(SupervisorJob() + Dispatchers.Default)

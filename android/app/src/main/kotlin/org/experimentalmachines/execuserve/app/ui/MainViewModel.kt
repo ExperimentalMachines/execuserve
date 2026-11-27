@@ -39,6 +39,7 @@ import org.experimentalmachines.execuserve.host.TestFailure
 import org.experimentalmachines.execuserve.host.TestResult
 import org.experimentalmachines.execuserve.server.ApiKey
 import org.experimentalmachines.execuserve.server.BindMode
+import org.experimentalmachines.execuserve.server.KeyPermissions
 import org.experimentalmachines.execuserve.server.Pairings
 
 /** One message in the console's chat. A reply fills in as it streams. */
@@ -82,7 +83,10 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     val status: StateFlow<EngineStatus?> = graph.host.status.stateIn(viewModelScope, sharing, null)
     val environment = graph.host.environment
     val settings: StateFlow<HostSettings?> = graph.settings.settings.stateIn(viewModelScope, sharing, null)
-    val keys: StateFlow<List<ApiKey>> = graph.settings.keys.stateIn(viewModelScope, sharing, emptyList())
+
+    /** As the server enforces them, so a permission shows as changed once it is in force. */
+    val keys: StateFlow<List<ApiKey>> = graph.host.enforcedKeys
+
     val recovery = graph.settings.recovery.stateIn(viewModelScope, sharing, null)
     val installed = graph.models.installed
     val problems = graph.models.problems
@@ -374,6 +378,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     fun addKey(name: String) = viewModelScope.launch { graph.settings.addKey(name) }
 
     fun revokeKey(id: String) = viewModelScope.launch { graph.settings.revokeKey(id) }
+
+    fun setPermissions(id: String, change: (KeyPermissions) -> KeyPermissions) = viewModelScope.launch { graph.settings.setPermissions(id, change) }
 
     /** The browser waiting to sign in that a scanned QR code or a typed code names, or null. */
     suspend fun findPairing(scannedOrTyped: String): Pairings.Request? = graph.host.pairings.find(scannedOrTyped)
