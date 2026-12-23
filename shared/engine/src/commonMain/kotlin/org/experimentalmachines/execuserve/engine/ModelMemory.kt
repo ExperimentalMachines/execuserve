@@ -42,23 +42,61 @@ object ModelMemory {
 
     private const val FLOAT_BYTES = 4L
 
+    /**
+     * How the cache stores its values. The float cache is what every export has built until
+     * now. The int8 cache (an export whose name carries the `q8kv` tag, made with ExecuTorch's
+     * `quantize_kv_cache`) keeps one byte per value and, per token and head, a scale and a
+     * zero point, taken here as two floats. The KV study (ExecuPack, 2026-12) measured
+     * Qwen3-1.7B at 32k with peak resident memory of 3.3 GiB on the int8 cache against 8.2 on
+     * the float one; these figures give about 3.3 for the int8 file, which is the check on the
+     * per-token overhead.
+     */
+    enum class KvCache(private val valueBytes: Long, private val perTokenHeadBytes: Long) {
+        FLOAT32(FLOAT_BYTES, 0L),
+        INT8(1L, 2 * FLOAT_BYTES),
+        ;
+
+        /** Bytes per token and head, for K and V together, of a head of [headDim] values. */
+        fun bytesPerTokenHead(headDim: Int): Long = 2L * (headDim * valueBytes + perTokenHeadBytes)
+    }
+
+    private val KV_TAG = Regex("(^|[-_])(q8kv|f32kv|f16kv)(?=[-_.]|$)", RegexOption.IGNORE_CASE)
+
     /** The shape for a model named [name] (a repository, a source model or an install id), or null. */
     fun shapeFor(name: String): Shape? {
-        val normal = name.substringAfterLast('/').lowercase()
+        val normal = name.substringAfterLast('/').lowercase().replace(KV_TAG, "$1").trimStart { !it.isLetterOrDigit() }
         return SHAPES.entries.filter { normal.startsWith(it.key) }.maxByOrNull { it.key.length }?.value
     }
 
+    /** The cache a build named [name] holds: int8 when its name carries the `q8kv` tag, else float. */
+    fun kvCacheFor(name: String): KvCache = if (Regex("(^|[-_])q8kv(?=[-_.]|$)", RegexOption.IGNORE_CASE).containsMatchIn(name.substringAfterLast('/'))) {
+        KvCache.INT8
+    } else {
+        KvCache.FLOAT32
+    }
+
+    /** The cache width a name states outright (`q8kv` or `f32kv`), or null when it states none. */
+    fun kvCacheTag(name: String): KvCache? {
+        val tag = KV_TAG.find(name.substringAfterLast('/'))?.groupValues?.get(2)?.lowercase()
+        return when (tag) {
+            "q8kv" -> KvCache.INT8
+            "f32kv" -> KvCache.FLOAT32
+            else -> null
+        }
+    }
+
     /** Bytes of KV cache for [window] tokens: K and V, every attention layer, head and dimension. */
-    fun cacheBytes(shape: Shape, window: Int): Long = 2L * shape.attentionLayers * shape.kvHeads * shape.headDim * window * FLOAT_BYTES
+    fun cacheBytes(shape: Shape, window: Int, kv: KvCache = KvCache.FLOAT32): Long =
+        shape.attentionLayers * shape.kvHeads * kv.bytesPerTokenHead(shape.headDim) * window
 
     /**
      * Bytes in memory once a CPU or GPU build of [name] with a [window]-token window and
      * [fileBytes] of weights is loaded, or null when the window or the shape is not known.
      */
-    fun needBytes(name: String, window: Int?, fileBytes: Long): Long? {
+    fun needBytes(name: String, window: Int?, fileBytes: Long, kv: KvCache = kvCacheFor(name)): Long? {
         val shape = shapeFor(name) ?: return null
         if (window == null || window <= 0) return null
-        return fileBytes + cacheBytes(shape, window) + RUNTIME_BYTES
+        return fileBytes + cacheBytes(shape, window, kv) + RUNTIME_BYTES
     }
 
     /**
@@ -71,8 +109,16 @@ object ModelMemory {
         return when {
             npu != null -> NpuMemory.needBytes(npu.runnerOptions, entry.sizeBytes)
             entry.backend == QNN_BACKEND -> null
-            else -> needBytes(entry.source ?: entry.id, entry.contextLength, entry.sizeBytes)
-                ?: needBytes(entry.id, entry.contextLength, entry.sizeBytes)
+            else -> {
+                // The shape comes from the source model when there is one, but the cache width is a property
+                // of the build, and only the build's own id carries its tag: a source of "meta-llama/Llama-3.2-1B"
+                // says nothing about whether this file holds an int8 cache.
+                // An explicit tag on the build's own id wins, so an f32kv build sourced from a q8kv repository is
+                // not undercounted; the source's tag is a fallback for an id that states nothing.
+                val kv = kvCacheTag(entry.id) ?: kvCacheTag(entry.source ?: "") ?: KvCache.FLOAT32
+                needBytes(entry.source ?: entry.id, entry.contextLength, entry.sizeBytes, kv)
+                    ?: needBytes(entry.id, entry.contextLength, entry.sizeBytes, kv)
+            }
         }
     }
 
