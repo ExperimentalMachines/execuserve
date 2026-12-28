@@ -28,9 +28,10 @@ internal fun ApplicationCall.requireChat() {
 
 /** The caller, who must be allowed to load and unload models for every app on the phone. */
 internal fun ApplicationCall.requireLoadUnload() {
-    if (!permissions.loadUnload) {
+    if (!permissions.mayLoadUnload) {
         throw forbidden(
-            "This key may not load or unload models: every app on this phone shares them. Allow it in ExecuServe (Settings, API keys).",
+            "This key may not load or unload models: every app on this phone shares them. " +
+                if (permissions.phoneMinutes != null) "A key with a phone time limit never may." else "Allow it in ExecuServe (Settings, API keys).",
             "permission_denied",
         )
     }
@@ -53,7 +54,7 @@ internal fun ApplicationCall.requireModel(model: String) {
 internal fun KeyPermissions.toJson(): JsonObject = JsonObject(
     mapOf(
         "chat" to JsonPrimitive(chat),
-        "load_unload" to JsonPrimitive(loadUnload),
+        "load_unload" to JsonPrimitive(mayLoadUnload),
         "models" to (models?.sorted()?.map(::JsonPrimitive)?.let(::JsonArray) ?: JsonNull),
     ),
 )

@@ -6,8 +6,10 @@ import io.ktor.server.routing.RoutingPipelineCall
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.experimentalmachines.execuserve.api.ApiError
+import org.experimentalmachines.execuserve.engine.ClientId
 import org.experimentalmachines.execuserve.engine.EngineStatus
 import org.experimentalmachines.execuserve.engine.ModelEntry
+import org.experimentalmachines.execuserve.engine.Units
 
 /** A route selects a model, not another scheduler or security boundary. */
 internal fun ApplicationCall.hostedModel(ctx: ServerContext): ModelEntry? {
@@ -68,12 +70,25 @@ internal fun ApplicationCall.visibleStatus(ctx: ServerContext, clientId: String)
     )
 }
 
-internal fun ApplicationCall.statusBody(ctx: ServerContext, clientId: String): JsonObject {
-    val body = StatusJson.of(visibleStatus(ctx, clientId), ctx.version, ctx.threads())
+internal suspend fun ApplicationCall.statusBody(ctx: ServerContext, client: ClientId): JsonObject {
+    val body = StatusJson.of(visibleStatus(ctx, client.id), ctx.version, ctx.threads())
+    val left = ctx.engine.timeLeftMs(client)
     return JsonObject(
         body + buildMap {
             put("scheduler_scope", JsonPrimitive("server"))
             put("permissions", permissions.toJson())
+            // The caller's own, and only when it has a limit.
+            left?.let {
+                put(
+                    "phone_time",
+                    JsonObject(
+                        mapOf(
+                            "minutes_per_hour" to JsonPrimitive(permissions.phoneMinutes),
+                            "seconds_left" to JsonPrimitive(it.coerceAtLeast(0) / Units.MS_PER_SECOND),
+                        ),
+                    ),
+                )
+            }
             hostedModel(ctx)?.let { put("model_scope", JsonPrimitive(it.id)) }
         },
     )

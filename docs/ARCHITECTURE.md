@@ -154,7 +154,7 @@ removes every data race on the runtime and on the cache record by construction r
 than by locking.
 
 A model is **resident** when it is loaded, mapped and holding its own KV cache. The default
-is one resident; Settings can request up to two or three. With automatic CPU threads, the
+is one resident; "Keep several models in memory" on Hosting raises it to three. With automatic CPU threads, the
 Android adapter preserves a fixed process-wide pool so several models can remain resident.
 A custom thread count limits residency to one. Each model retains its own client-owned
 sequence cache and reply ledger. All model URLs share the same listener, queue and limits.
@@ -165,6 +165,15 @@ safe ceiling to one; idle extras close only on the lane, including after an acti
 Critical memory callbacks release residents through that same lane. Merely hiding the
 console to open another client does not evict models. Residency avoids model reloads;
 generation still runs one request at a time.
+
+`ModelMemory` estimates what a model needs: its file, its KV cache (one byte a value for the
+`q8kv` exports, four for `f32kv`) and the runtime's working space. When the models in memory
+and the next one would pass 65% of the phone's RAM, idle ones are unloaded first. An
+estimate refuses a load only when it is more than all of the phone's RAM; below that the screens
+say Tight or Risky and the load is tried, whoever asks for it, so a client whose key may use a
+Risky model can make Android close other apps, or this one. Two more checks refuse: a MediaTek
+NPU build, whose load was measured to get the app killed, and a model that crashed the app while
+loading, until the person asks for it again.
 
 ## Request lifecycle
 
@@ -181,7 +190,9 @@ HTTP ─▶ parse + validate ─▶ authorize ─▶ admit ─▶ queue ─▶ l
 2. **Admit or refuse.** The queue is bounded (default 16 waiting) and so is each client
    (default 4 in flight, keyed by API key or address). Refusals are `429` with
    `Retry-After`. Refusals for conditions (thermal, battery, stopping) are `503`.
-3. **Queue.** FIFO with one bounded exception, model affinity (below). A queued request
+   A key with phone time (below) that has used it up gets `429` too, before its body is read.
+3. **Queue.** Clients take turns: the next request is the oldest of the client whose last turn
+   is longest ago, with one bounded exception, model affinity (below). A queued request
    has a deadline (default 120 s); past it the request is failed with `timeout` and never
    touches the lane. Every request also has an absolute deadline (default 10 min).
 4. **Run.** The lane makes the model resident if needed, brings the sequence cache to the
@@ -191,21 +202,33 @@ HTTP ─▶ parse + validate ─▶ authorize ─▶ admit ─▶ queue ─▶ l
    behind is cancelled rather than buffered. `max_tokens` is capped at the model's window.
 
 The SSE response is opened only when the job produces its **first token** (or after 15 s
-of prefill, so that heartbeats can start). Until then nothing is written, so a queue
-timeout, a load failure, or a prompt that overflows the window during prefill still travels
-as a real HTTP status, which is what the OpenAI SDKs retry on (408, 429, 5xx) and what an
+of waiting, so that heartbeats can start). Until then nothing is written, so a load
+failure or a prompt that overflows the window within those 15 s still travels as a real HTTP
+status (a queue timeout, 120 s by default, does so only without streaming), which is what the OpenAI SDKs retry on (408, 429, 5xx) and what an
 agent reads to trim its context (`context_length_exceeded`). After the stream opens, a failure can only be sent in-stream, as
 `data: {"error": {...}}`, which the Python SDK raises as `APIError`. One coroutine writes
 each response, so heartbeats and tokens never interleave on the channel.
 
 ### Model affinity
 
-With several models requested, strict FIFO swaps models on every request and spends the
-phone reloading. The picker prefers the oldest request for a model that is already
-resident **unless** the oldest request overall has waited longer than `maxAffinityWaitMs`
+With several models requested, strict turns swap models on every request and spend the
+phone reloading. The picker prefers the first request in turn whose model is already
+resident **unless** the request whose turn it is has waited longer than `maxAffinityWaitMs`
 (default 10 s), in which case it takes that one. This is a preference applied when the lane
 picks, not a latency bound: a long generation in progress delays everyone. The absolute
 deadline is the bound.
+
+### Phone time
+
+A key can be given minutes an hour. `PhoneTime` charges a client for the time its requests hold
+the lane (loading, reading and writing, at least 1 s each), because that is what it takes from
+everyone else; tokens do not measure it, and a client that hangs up leaves no token count. The
+allowance refills continuously, is rebuilt from the run history at a restart, and is not
+interrupted when it runs out: the running request finishes and the next is refused with
+`Retry-After`. A limited key's reply also ends after 60 s of writing when another client waits,
+with finish reason `length`, and a limited key cannot load or unload models by itself. No key is
+limited until someone sets it. The measurements behind this are in
+[the design](superpowers/specs/2026-12-28-client-limits-design.md).
 
 ### Cancellation
 
@@ -353,8 +376,11 @@ Every fragment the runtime emits passes through the same filters, in order:
 ## Accounting
 
 The Java API exposes no tokenizer. The runtime reports prompt and generated token counts
-for the `generate` call; text fed ahead in pieces is estimated from that call's own
-characters-per-token rate. `usage.prompt_tokens_details.cached_tokens` reports what the
+for the `generate` call only. For text fed ahead in pieces, the adapter reads the runner's
+position after the prompt from the line it logs (`given pos_ N, num_prompt_tokens M`), which
+is the exact count. Qualcomm's and MediaTek's runners take the prompt whole, so theirs is exact
+already. If the line cannot be read, the pieces are estimated from the call's own
+characters-per-token rate and the run record says how many tokens were. `usage.prompt_tokens_details.cached_tokens` reports what the
 sequence cache saved. Window pre-checks use four characters per token and are only a
 first gate: a runtime overflow is still translated to `context_length_exceeded`.
 
@@ -507,7 +533,7 @@ Errors use OpenAI's shape. Status codes: 400 `invalid_request_error`
 share), 503 `server_overloaded` (the server full, too hot, stopping), 500. The Messages API
 answers the same statuses in Anthropic's error shape. Accepted
 and ignored: `top_p`, penalties, `seed`, `user`, `logit_bias`, because the runtime's sampler
-has only temperature. The response header `x-execuserve-ignored` names them.
+has only temperature, and none above 1: a higher one is run at 1. The response header `x-execuserve-ignored` names them.
 
 ## Edge cases and what happens
 
@@ -516,12 +542,14 @@ has only temperature. The response header `x-execuserve-ignored` names them.
 | Client disconnects mid-stream | Ktor's `HttpRequestLifecycle` cancels the handler, which cancels the job; the runner stops within a token |
 | Client disconnects while its prompt is read | the same cancel, noticed between prompt chunks: the lane was busy 37 s for nobody on the POCO before the lifecycle plugin, 0.9 s after (regression test in `ServeHostTest`) |
 | Client disconnects while queued | the handler is cancelled, the job leaves the queue |
-| Two clients, same model | FIFO on one lane; each prompt either extends the cache or resets it |
+| Two clients, same model | they take turns on one lane; each prompt either extends the cache or resets it |
+| A key out of phone time | 429 `rate_limit_exceeded` with `Retry-After`; `x-should-retry: false` when the wait is over 60 s, so the SDKs do not hold the caller |
 | Queue full | 503 with `Retry-After` derived from recent job times; a client over its own share gets 429 |
-| Prompt longer than the window | 400 `context_length_exceeded` before queueing (estimate) or from the runtime |
+| Prompt longer than the window | 400 `context_length_exceeded` before queueing (estimate) or from the runtime: its two messages, or the KV cache's own when an export's prefill is shorter than its window |
 | Model file deleted while resident | the mapping keeps working; unload on next rescan |
 | Request for a model not resident | loaded on the lane; the residency ceiling evicts the least-recently-used idle model when needed |
-| Load fails (bad file, wrong runtime version) | that request fails 500 with the runtime's message; the model is marked broken until rescanned |
+| Load fails (wrong runtime version, a file cut short) | that request fails 500 with the runtime's first error, one line; the model is marked broken, and later requests get 503, until it is retried or rescanned |
+| The model file is not an ExecuTorch program (empty, or never written) | the same, but found from the file's first bytes before any other model is unloaded to make room |
 | Generation throws | job fails, cache cleared, runtime reset; the next job is unaffected |
 | Runtime hangs | the watchdog marks the engine `WEDGED` after the grace period; admission closes and the service restarts the process |
 | Client reads slower than the model writes | the bounded event channel overflows, the job is cancelled |
@@ -562,7 +590,8 @@ So a chosen count is applied by a throwaway memory-mapped `Module.load` **betwee
 constructor and its `load()`. The order matters: XNNPACK binds the pool that exists when the
 model loads, and resizing after that frees the pool under it. The first version did it after
 `load()` and crashed with SIGSEGV in `generate` on the POCO. The effective count is read back
-from ExecuTorch's own log buffer (`Module.readLogBufferStatic`), shown in Settings, the status
+from ExecuTorch's lines in Android's log (its own buffer, `Module.readLogBufferStatic`, stays
+empty in our 1.6.0 build), shown in Settings, the status
 JSON and `/metrics`, and recorded on every run.
 
 The important distinction is changing the count. In ExecuTorch 1.4.0, a reset to the
@@ -613,8 +642,8 @@ but give no rates, benchmark runs are kept apart, and every figure carries its n
 `Metrics.discrepancies` checks each run against itself without trusting either clock: the
 runtime's and this side's decode times more than 10% apart, queue plus load plus prefill
 longer than the time to the first token, a first token after the end, more tokens reused than
-the prompt held. A prompt's tokens are partly estimated when it is read in several runtime
-calls (only the last call reports a count), and the record says how many. On the POCO, 47
+the prompt held. Where a prompt's tokens had to be estimated (Accounting, above), the record
+says how many. On the POCO, 47
 runs of real traffic showed no discrepancy.
 
 The benchmark reads a numbered list, short enough for one runtime call so its token count is

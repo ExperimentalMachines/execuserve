@@ -63,6 +63,8 @@ private val Light = lightColorScheme(
     onSurfaceVariant = Color(0xFF5B5F67),
     surfaceContainer = Color(0xFFF3F4F7),
     surfaceContainerHigh = Color(0xFFECEDF1),
+    // Unset, Material's own purple grey shows through: code blocks, switches that are off.
+    surfaceContainerHighest = Color(0xFFECEDF1),
     surfaceContainerLow = Color(0xFFFFFFFF),
     outline = Color(0xFF868D9A),
     outlineVariant = Color(0xFFE2E4E9),
@@ -93,6 +95,7 @@ private val Dark = darkColorScheme(
     onSurfaceVariant = Color(0xFFCCCED2),
     surfaceContainer = Color(0xFF242427),
     surfaceContainerHigh = Color(0xFF2A2A2D),
+    surfaceContainerHighest = Color(0xFF2A2A2D),
     surfaceContainerLow = Color(0xFF1C1C1E),
     outline = Color(0xFF747A84),
     outlineVariant = Color(0xFF3A3A40),
@@ -143,6 +146,20 @@ private fun tonesOf(dark: Boolean): Tones {
 }
 
 val LocalTones = staticCompositionLocalOf { tonesOf(dark = false) }
+
+/**
+ * What the Requests screen draws with: the parts of a request's time, and the bars over time.
+ * Told apart with every common colour blindness and against the panel in each theme (checked
+ * with a palette validator, 2026-12-28); each is always beside its name, never the only sign.
+ */
+@Immutable
+data class ChartColors(val load: Color, val prompt: Color, val writing: Color, val notCompleted: Color)
+
+private val LightChart = ChartColors(Color(0xFF00897B), Color(0xFF2B57BF), Color(0xFFC2410C), Color(0xFFB01652))
+private val DarkChart = ChartColors(Color(0xFF1FA896), Color(0xFF6F93EA), Color(0xFFE8623F), Color(0xFFE0558C))
+
+@Composable
+fun chartColors(): ChartColors = if (LocalDark.current) DarkChart else LightChart
 
 /*
  * Type: IBM Plex, one superfamily. Plex Sans for everything read, measurements included, with

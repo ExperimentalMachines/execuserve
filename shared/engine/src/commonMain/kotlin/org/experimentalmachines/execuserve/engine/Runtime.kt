@@ -29,7 +29,12 @@ data class NpuFiles(val chunks: List<String>, val embedding: String, val runnerO
  */
 data class ModelFacts(val contextLength: Int?, val prefillLength: Int? = null, val stateResetAtZero: Boolean? = null, val chunkedPrefill: Boolean = true)
 
-/** What one `generate` call measured. Zero means the runtime did not say. */
+/**
+ * What one `generate` call measured. Zero means the runtime did not say.
+ *
+ * @property promptTokens the tokens of this call's own text.
+ * @property generatedTokens every token sampled, the first included, by the runtime's own count.
+ */
 data class RuntimeOutcome(val promptTokens: Int = 0, val generatedTokens: Int = 0, val prefillMs: Long = 0, val decodeMs: Long = 0)
 
 /** A failure the runtime reported, as text a person can act on. */
@@ -54,6 +59,12 @@ interface LlmRuntime {
      * Android runner never does, so the engine writes the family's BOS into the text.
      */
     fun tokenizerAddsBos(files: ModelFiles): Boolean
+
+    /**
+     * Why [files] cannot be a model at all, from a look at the file alone, or null. Asked before
+     * another model is unloaded to make room: a damaged download must not cost a working one.
+     */
+    fun unusable(files: ModelFiles): String? = null
 
     /** Reads [ModelFacts] without opening the model for generation. Throws if unreadable. */
     fun probe(files: ModelFiles): ModelFacts
@@ -96,6 +107,13 @@ interface LlmSession : AutoCloseable {
      * @throws ContextOverflow when the window fills before or while generating.
      */
     fun generate(text: String, temperature: Float, onToken: (String) -> Unit): RuntimeOutcome
+
+    /**
+     * How many tokens the runtime held when the last [generate] had read its text and written
+     * nothing: the cached ones, everything fed by [prefill] and the text itself, as the
+     * tokenizer counted them. Null from a runtime that does not say.
+     */
+    val promptEnd: Int? get() = null
 
     /**
      * Back to position zero with no state from any earlier prompt, including recurrent

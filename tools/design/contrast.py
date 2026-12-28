@@ -75,10 +75,10 @@ def pairs():
         ("working", "surface", "label", "Working, Tool call"),
         ("attention", "surface", "label", "Starting, Paused, Cut off, warnings"),
         ("failed", "surface", "label", "Could not start, Failed, Delete"),
-        ("good", "background", "label", "header: Serving"),
-        ("working", "background", "label", "header: Working"),
-        ("attention", "background", "label", "header: Paused"),
-        ("failed", "background", "label", "header: Not responding"),
+        ("good", "background", "label", "header: Serving; code sample"),
+        ("working", "background", "label", "header: Working; code sample"),
+        ("attention", "background", "label", "header: Paused; code sample"),
+        ("failed", "background", "label", "header: Not responding; code sample"),
         # Pills: the only place a state colour fills a shape
         ("onGoodContainer", "goodContainer", "label", "Loaded pill"),
         ("onWorkingContainer", "workingContainer", "label", "working pill"),
@@ -90,6 +90,11 @@ def pairs():
         ("outline", "surface", "mark", "input, segment and button outlines"),
         ("working", "surface", "mark", "progress"),
         ("primary", "surface", "mark", "switch track, focus"),
+        # Charts on Requests
+        ("chartLoad", "surface", "mark", "a run's load"),
+        ("chartPrompt", "surface", "mark", "prompt, completed requests, phone time"),
+        ("chartWriting", "surface", "mark", "writing"),
+        ("chartNotCompleted", "surface", "mark", "requests not completed"),
     ]
 
 if __name__ == "__main__":

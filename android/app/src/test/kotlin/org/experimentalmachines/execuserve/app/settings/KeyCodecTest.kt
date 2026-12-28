@@ -25,8 +25,15 @@ class KeyCodecTest {
             // No model at all is not every model.
             ApiKey("b", "No model", "es-b", KeyPermissions(chat = true, loadUnload = false, models = emptySet())),
             ApiKey("c", "Two models", "es-c", KeyPermissions(chat = false, loadUnload = true, models = setOf("y", "x"))),
+            ApiKey("d", "Limited", "es-d", KeyPermissions(phoneMinutes = 5)),
         )
         assertEquals(keys, KeyCodec.decode(KeyCodec.encode(keys, before = null)))
+    }
+
+    @Test
+    fun aKeyStoredBeforeLimitsHasNone() {
+        val before = """[{"id":"a","name":"App","secret":"es-a","permissions":{"chat":true,"loadUnload":false,"models":null}}]"""
+        assertNull(KeyCodec.decode(before).single().permissions.phoneMinutes)
     }
 
     @Test

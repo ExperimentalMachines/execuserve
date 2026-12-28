@@ -83,6 +83,9 @@ data class JobRecord(
     /** CPU threads the runtime computed with, when it could say. */
     val threads: Int? = null,
 ) {
+    /** How long it held the lane: loading, reading and writing. Zero when it never got there. */
+    val laneMs: Long get() = (totalMs - queueMs).coerceAtLeast(0)
+
     /** The finish reason as OpenAI spells it, or the failure kind in the same style. */
     val outcome: String get() = finish?.wire ?: failure?.name?.lowercase().orEmpty()
 

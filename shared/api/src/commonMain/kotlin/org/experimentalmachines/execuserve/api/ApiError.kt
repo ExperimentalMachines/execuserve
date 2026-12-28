@@ -20,6 +20,11 @@ class ApiError(
     val param: String? = null,
     /** Seconds, sent as `Retry-After` so clients back off by the server's estimate. */
     val retryAfterSeconds: Int? = null,
+    /**
+     * False is sent as `x-should-retry: false`: the official SDKs otherwise retry a 429 by
+     * themselves, sleeping through a long `Retry-After` or ignoring it.
+     */
+    val shouldRetry: Boolean = true,
 ) : Exception(message) {
 
     fun toJson(): JsonObject = buildJsonObject {
@@ -64,8 +69,14 @@ class ApiError(
             "request_too_large",
         )
 
-        fun rateLimited(message: String, retryAfterSeconds: Int) =
-            ApiError(HttpStatus.TOO_MANY_REQUESTS, "rate_limit_error", message, "rate_limit_exceeded", retryAfterSeconds = retryAfterSeconds)
+        fun rateLimited(message: String, retryAfterSeconds: Int, shouldRetry: Boolean = true) = ApiError(
+            HttpStatus.TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            message,
+            "rate_limit_exceeded",
+            retryAfterSeconds = retryAfterSeconds,
+            shouldRetry = shouldRetry,
+        )
 
         fun overloaded(message: String, retryAfterSeconds: Int? = null) =
             ApiError(HttpStatus.SERVICE_UNAVAILABLE, "server_error", message, "server_overloaded", retryAfterSeconds = retryAfterSeconds)

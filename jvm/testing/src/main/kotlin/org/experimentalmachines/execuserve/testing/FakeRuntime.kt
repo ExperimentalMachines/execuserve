@@ -30,6 +30,10 @@ class FakeRuntime(
     /** The reply for a prompt, as the fragments the model would emit. */
     private val reply: (prompt: String) -> List<String> = { listOf("Hello", " world", "<|im_end|>") },
     override val id: String = "fake",
+    /** Whether a session says how many tokens it holds after a prompt; see [LlmSession.promptEnd]. */
+    private val saysPosition: Boolean = true,
+    /** Tokens a fragment took beyond its callback, as an emoji split over several does. */
+    private val extraTokens: (fragment: String) -> Int = { 0 },
 ) : LlmRuntime {
     val log: MutableList<String> = CopyOnWriteArrayList()
 
@@ -46,10 +50,15 @@ class FakeRuntime(
     /** Files that fail to open, with the message. */
     val broken: MutableMap<String, String> = java.util.concurrent.ConcurrentHashMap()
 
+    /** Files a look alone shows to be no model, with the message; see [LlmRuntime.unusable]. */
+    val damaged: MutableMap<String, String> = java.util.concurrent.ConcurrentHashMap()
+
     /** When set, generate blocks on this before producing anything: a wedged native call. */
     @Volatile var hang: CountDownLatch? = null
 
     override fun tokenizerAddsBos(files: ModelFiles): Boolean = true
+
+    override fun unusable(files: ModelFiles): String? = damaged[files.model]
 
     override fun probe(files: ModelFiles): ModelFacts = ModelFacts(window, prefillLength, true, chunkedPrefill)
 
@@ -70,6 +79,9 @@ class FakeRuntime(
 
         @Volatile private var stopRequested = false
 
+        override var promptEnd: Int? = null
+            private set
+
         @Volatile var closed = false
 
         override fun prefill(text: String) {
@@ -86,6 +98,7 @@ class FakeRuntime(
             log += "generate $text"
             if (held.length + text.length > window) throw ContextOverflow("Max seq length exceeded")
             held.append(text)
+            if (saysPosition) promptEnd = held.length
             pause(text.length)
             hang?.await(1, TimeUnit.MINUTES)
             stopRequested = false
@@ -94,7 +107,7 @@ class FakeRuntime(
                 if (held.length + 1 > window) break
                 if (tokenDelayMs > 0) Thread.sleep(tokenDelayMs)
                 onToken(fragment)
-                produced++
+                produced += 1 + extraTokens(fragment)
                 // The stopping token and the end-of-sequence token are sampled, never fed.
                 if (stopRequested || fragment in EOS) break
                 held.append(fragment)

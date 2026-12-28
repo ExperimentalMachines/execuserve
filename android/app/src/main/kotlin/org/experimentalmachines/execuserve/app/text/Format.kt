@@ -20,9 +20,6 @@ object Format {
 
     fun percent(part: Long, whole: Long): String = if (whole > 0) "${(part * PERCENT / whole).coerceIn(0, PERCENT)}%" else "0%"
 
-    /** A rate to the nearest whole number, for two rates side by side: "55". */
-    fun whole(perSecond: Double): String = String.format(locale, "%.0f", perSecond)
-
     /** A time in seconds to one decimal, unspaced, beside a rate: "1.5s". */
     fun seconds(ms: Long): String = String.format(locale, "%.1fs", ms / MS_PER_SECOND.toDouble())
 
@@ -37,6 +34,17 @@ object Format {
 
     /** Milliseconds below a second, seconds with two decimals above. */
     fun duration(ms: Long): String = if (ms < MS_PER_SECOND) "$ms ms" else String.format(locale, "%.2f s", ms / MS_PER_SECOND.toDouble())
+
+    /** A longer stretch, to the unit that matters: "40 s", "12 min", "1 h 5 min". */
+    fun span(ms: Long): String {
+        val minutes = ms / Units.MS_PER_MINUTE
+        val hours = ms / Units.MS_PER_HOUR
+        return when {
+            minutes == 0L -> "${ms / MS_PER_SECOND} s"
+            hours == 0L -> "$minutes min"
+            else -> "$hours h ${minutes - hours * (Units.MS_PER_HOUR / Units.MS_PER_MINUTE)} min"
+        }
+    }
 
     /** A request's moment with its date: history lasts 30 days, so a time alone is ambiguous. */
     fun dateTime(epochMs: Long): String = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.MEDIUM, locale).format(Date(epochMs))

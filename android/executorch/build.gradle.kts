@@ -22,4 +22,6 @@ dependencies {
     implementation(libs.qnn.runtime)
     // VulkanSupport.usableState, which the Models screen collects.
     api(libs.kotlinx.coroutines.core)
+
+    testImplementation(libs.junit)
 }

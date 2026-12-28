@@ -1,5 +1,6 @@
 package org.experimentalmachines.execuserve.server
 
+import org.experimentalmachines.execuserve.engine.ClientId
 import org.experimentalmachines.execuserve.engine.Units
 
 /** A request body larger than this is refused before it is read: 4 MiB fits any chat. */
@@ -48,8 +49,16 @@ data class KeyPermissions(
     val loadUnload: Boolean = false,
     /** The model ids this key may use, or null for every model, including ones installed later. */
     val models: Set<String>? = null,
+    /**
+     * Minutes an hour this key's requests may hold the phone, or null for no limit
+     * ([org.experimentalmachines.execuserve.engine.PhoneTime]).
+     */
+    val phoneMinutes: Int? = null,
 ) {
     fun allows(model: String): Boolean = models == null || model in models
+
+    /** A direct load or unload holds the phone too, and is not charged: a limited key may do neither. */
+    val mayLoadUnload: Boolean get() = loadUnload && phoneMinutes == null
 
     companion object {
         /** What every key could do before keys had permissions, and still can when made so. */
@@ -64,7 +73,10 @@ data class KeyPermissions(
 }
 
 /** One issued key. [id] is stable and is the client's identity for limits and logs. */
-data class ApiKey(val id: String, val name: String, val secret: String, val permissions: KeyPermissions = KeyPermissions.FULL)
+data class ApiKey(val id: String, val name: String, val secret: String, val permissions: KeyPermissions = KeyPermissions.FULL) {
+    /** This key as the engine knows it: whose requests they are, and how long they may hold the phone. */
+    val client: ClientId get() = ClientId("key:$id", name, permissions.phoneMinutes?.let { it * Units.MS_PER_MINUTE })
+}
 
 /** Looks up the key a request presented. */
 fun interface KeyVerifier {

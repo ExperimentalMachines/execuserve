@@ -28,7 +28,7 @@ fun memoryNeed(entry: ModelEntry): Long? = ModelMemory.needFor(entry)
 fun memoryNeed(variant: CatalogVariant): Long? = when {
     variant.npu != null -> variant.npu?.let { NpuMemory.needBytes(it.runner, variant.installBytes) }
     variant.backend == HfCatalog.QNN -> null
-    else -> ModelMemory.needBytes(variant.repo, variant.context, variant.sizeBytes)
+    else -> listOf(variant.installId, variant.repo).firstNotNullOfOrNull { ModelMemory.needBytes(it, variant.context, variant.sizeBytes) }
 }
 
 /** This phone's memory in all and free now, from Android. */
@@ -62,8 +62,9 @@ fun MemoryNeed(need: Long?, qualcomm: Boolean = false) {
     )
     when (fit) {
         ModelMemory.Fit.TIGHT -> Text(stringResource(R.string.memory_tight), style = MaterialTheme.typography.bodySmall, color = tones.attention.color)
+        ModelMemory.Fit.RISKY -> Text(stringResource(R.string.memory_risky), style = MaterialTheme.typography.bodySmall, color = tones.attention.color)
         ModelMemory.Fit.WONT_FIT -> Text(
-            stringResource(R.string.memory_wont_fit, Format.bytes(ModelMemory.usableBytes(phone?.totalBytes ?: 0))),
+            stringResource(R.string.memory_wont_fit, Format.bytes(phone?.totalBytes ?: 0)),
             style = MaterialTheme.typography.bodySmall,
             color = tones.failed.color,
         )

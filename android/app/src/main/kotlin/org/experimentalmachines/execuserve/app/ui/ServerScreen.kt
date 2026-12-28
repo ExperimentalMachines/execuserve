@@ -8,8 +8,6 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,11 +17,13 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
@@ -46,7 +46,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -62,6 +61,7 @@ import kotlinx.coroutines.delay
 import org.experimentalmachines.execuserve.app.R
 import org.experimentalmachines.execuserve.app.settings.Recovery
 import org.experimentalmachines.execuserve.app.text.Format
+import org.experimentalmachines.execuserve.catalog.BuildName
 import org.experimentalmachines.execuserve.engine.EngineStatus
 import org.experimentalmachines.execuserve.engine.JobRecord
 import org.experimentalmachines.execuserve.engine.LaneState
@@ -76,7 +76,6 @@ import org.experimentalmachines.execuserve.host.HostSettings
 import org.experimentalmachines.execuserve.host.ModelEndpoints
 import org.experimentalmachines.execuserve.host.ModelNames
 import org.experimentalmachines.execuserve.host.NetworkKind
-import org.experimentalmachines.execuserve.host.Outcome
 import org.experimentalmachines.execuserve.host.ServeHost
 import org.experimentalmachines.execuserve.host.ServerLook
 import org.experimentalmachines.execuserve.server.ApiKey
@@ -85,8 +84,7 @@ import org.experimentalmachines.execuserve.server.BindMode
 /**
  * Hosting: whether the server runs and what it is doing, how to connect to it, and which
  * installed models are in memory. Each concept has one name here and everywhere: installed
- * (files on the phone), in memory (open, answering without loading), memory limit (the most
- * models in memory at once), hosting (the server).
+ * (files on the phone), in memory (open, answering without loading), hosting (the server).
  */
 @Composable
 fun ServerScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean, openModels: () -> Unit, openRuns: () -> Unit, openChat: (String) -> Unit) {
@@ -110,6 +108,7 @@ fun ServerScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean, op
                 installed,
                 current,
                 recovery,
+                model,
                 model::start,
                 model::stop,
                 onEditMemory = { editingMemory = true },
@@ -129,20 +128,22 @@ fun ServerScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean, op
             item(key = "models-note") {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Note(stringResource(R.string.host_models_note))
-                    // At the limit, what loading another model does, said once for the list.
+                    // With no room for one more, what loading another model does, said once for the list.
                     EvictionNote(status, limit, installed)
                 }
             }
         }
         val resident = status?.resident.orEmpty().map { it.id }.toSet()
-        ModelNames.hostedOrder(installed, resident, current.defaultModel).forEach { entry ->
+        val names = BuildName.of(installed.map { it.id })
+        ModelNames.hostedOrder(installed.byModelAndWindow(), resident, current.defaultModel).forEach { entry ->
             item(key = "host-" + entry.id) {
                 HostedModel(
                     entry,
-                    ModelNames.shown(entry, installed),
+                    names,
                     status,
                     running,
-                    runs.firstOrNull { it.model == entry.id && it.api != Benchmark.API },
+                    // The last one that read its prompt: a refused or failed request has no speed to show.
+                    runs.firstOrNull { it.model == entry.id && it.api != Benchmark.API && it.prefillMs > 0 },
                     model,
                     onChat = { openChat(entry.id) },
                 )
@@ -171,6 +172,7 @@ private fun StatusPanel(
     installed: List<ModelEntry>,
     settings: HostSettings,
     recovery: Recovery?,
+    model: MainViewModel,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onEditMemory: () -> Unit,
@@ -219,20 +221,28 @@ private fun StatusPanel(
         if (installed.isNotEmpty()) {
             val inMemory = status?.resident?.size ?: 0
             CardLine(stringResource(R.string.host_fact_models), pluralStringResource(R.plurals.host_models_value, installed.size, installed.size, inMemory))
-            CardLine(
-                stringResource(R.string.host_fact_limit),
-                pluralStringResource(R.plurals.memory_limit_models, settings.memoryLimit, settings.memoryLimit),
-                action = stringResource(R.string.action_change) to onEditMemory,
-                actionDescription = stringResource(R.string.change_memory_limit),
-            )
-            val names = settings.startupModels { id -> installed.firstOrNull { it.id == id }?.let { ModelNames.shown(it, installed) } }
-                .take(settings.memoryLimit)
+            val first = settings.startupModels { id -> installed.firstOrNull { it.id == id }?.id }.mapNotNull { id -> installed.firstOrNull { it.id == id } }
             CardLine(
                 stringResource(R.string.host_fact_start),
-                if (names.isEmpty()) stringResource(R.string.host_start_none) else stringResource(R.string.host_start_loads, names.joinToString(", ")),
+                stringResource(if (first.isEmpty()) R.string.host_start_none else R.string.host_start_loads),
                 action = stringResource(R.string.action_change) to onEditMemory,
                 actionDescription = stringResource(R.string.change_startup_models),
             )
+            val names = BuildName.of(installed.map { it.id })
+            first.forEach { ModelLine(it, names, model) }
+        }
+    }
+}
+
+/** A model as a line of a card: its lab's picture, its name, and what sets its build apart. */
+@Composable
+private fun ModelLine(entry: ModelEntry, names: Map<String, BuildName>, model: MainViewModel) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        LabMark(model, entry.lab, 32.dp)
+        Column(Modifier.weight(1f)) {
+            Text(breakable(names.getValue(entry.id).model), style = MaterialTheme.typography.titleSmall)
+            val build = buildWords(entry, names)
+            if (build.isNotEmpty()) Text(build, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -253,7 +263,7 @@ private fun CardLine(label: String, value: String, action: Pair<String, () -> Un
 
 @Composable
 private fun Note(text: String) {
-    Text(text, Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 /** The second line of the card: why hosting is not running, or what it is doing right now. */
@@ -282,7 +292,7 @@ private fun lifecycleLine(server: ServeHost.State): String = when (server) {
 private fun laneLine(status: EngineStatus?, installed: List<ModelEntry>): String = when (status?.lane) {
     LaneState.LOADING -> {
         val id = status.loading ?: status.running?.model
-        stringResource(R.string.host_activity_loading, installed.firstOrNull { it.id == id }?.let { ModelNames.shown(it, installed) } ?: id.orEmpty())
+        stringResource(R.string.host_activity_loading, id?.let { inlineName(it, installed) }.orEmpty())
     }
     LaneState.PREFILLING -> stringResource(R.string.host_activity_reading, clientName(status.running?.client))
     LaneState.GENERATING -> stringResource(R.string.host_activity_writing, clientName(status.running?.client))
@@ -294,7 +304,7 @@ private fun laneLine(status: EngineStatus?, installed: List<ModelEntry>): String
 @Composable
 private fun HostedModel(
     entry: ModelEntry,
-    name: String,
+    names: Map<String, BuildName>,
     status: EngineStatus?,
     running: ServeHost.State.Running?,
     last: JobRecord?,
@@ -324,8 +334,8 @@ private fun HostedModel(
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             LabMark(model, entry.lab, 32.dp)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(breakable(name), style = MaterialTheme.typography.titleMedium)
-                Text(modelFacts(entry), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(breakable(names.getValue(entry.id).model), style = MaterialTheme.typography.titleMedium)
+                Text(modelFacts(entry, names), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 MemoryNeed(memoryNeed(entry), qualcomm = entry.backend == org.experimentalmachines.execuserve.catalog.HfCatalog.QNN)
             }
         }
@@ -334,13 +344,14 @@ private fun HostedModel(
             Text(state, style = MaterialTheme.typography.labelLarge, color = tone.color)
         }
         if (job != null || loading) Progress(job, status.lane, tone.color)
-        Rates(job, status?.lane, last, now)
+        // The speed of a model that cannot load says nothing a person can use.
+        if (broken == null) Rates(job, status?.lane, last, now)
         if (broken != null) Text(broken, style = MaterialTheme.typography.bodySmall, color = LocalTones.current.failed.color)
         ModelActions(entry, running != null, loaded, loading, broken != null, job, status?.lane, ConsoleChat.canChat(entry), model, onChat, details) {
             details =
                 !details
         }
-        if (details) ModelDetails(entry, last, running)
+        if (details) ModelDetails(entry, running)
     }
 }
 
@@ -413,14 +424,13 @@ private fun modelState(failed: Boolean, loading: Boolean, job: RunningJob?, lane
     }
 }
 
-/** At the memory limit, loading a model unloads the one used least recently: said before the tap. */
+/** With as many models in memory as may be, loading one unloads the one used least recently: said before the tap. */
 @Composable
 private fun EvictionNote(status: EngineStatus?, limit: Int, installed: List<ModelEntry>) {
     val resident = status?.resident.orEmpty()
     if (resident.size < limit) return
     val evicted = resident.minByOrNull { it.lastUsedMs } ?: return
-    val name = installed.firstOrNull { it.id == evicted.id }?.let { ModelNames.shown(it, installed) } ?: evicted.id
-    Note(stringResource(R.string.host_evicts, name, pluralStringResource(R.plurals.memory_limit_models, limit, limit)))
+    Note(stringResource(R.string.host_evicts, inlineName(evicted.id, installed)))
 }
 
 /**
@@ -467,37 +477,18 @@ private fun ModelActions(
     }
 }
 
-/** Build, window and size in one line: "NPU (Qualcomm) · 4k-token context · 1.6 GB on disk". */
+/** Build and size in one line: "32k-token context · 8-bit cache · 0.9 GB on disk". */
 @Composable
-internal fun modelFacts(entry: ModelEntry): String = listOfNotNull(
-    // Installs from before the backend was recorded: a Vulkan build says so in its name.
-    processorLabel(entry.backend ?: if ("vulkan" in entry.id) org.experimentalmachines.execuserve.catalog.HfCatalog.VULKAN else null),
-    entry.contextLength?.let { stringResource(R.string.host_model_context, Format.window(it)) },
-    stringResource(R.string.host_model_disk, Format.bytes(entry.sizeBytes)),
-).joinToString(" · ")
+private fun modelFacts(entry: ModelEntry, names: Map<String, BuildName>): String =
+    listOf(buildWords(entry, names), stringResource(R.string.host_model_disk, Format.bytes(entry.sizeBytes))).filter { it.isNotEmpty() }.joinToString(" · ")
 
-/** What a model last did, and where a client reaches this model alone. */
+/** The ID to send, and where a client that cannot send one reaches this model alone. */
 @Composable
-private fun ModelDetails(entry: ModelEntry, last: JobRecord?, running: ServeHost.State.Running?) {
-    if (last == null) {
-        Text(stringResource(R.string.host_no_requests), style = MaterialTheme.typography.bodySmall)
-    } else {
-        // How it ended first: a failed or cancelled request is the last request too.
-        Text(
-            stringResource(
-                R.string.host_last_request,
-                stringResource(Outcome.of(last).words),
-                remember(last.finishedAtMs) { Format.dateTime(last.finishedAtMs) },
-                Format.duration(last.totalMs),
-            ),
-            style = MaterialTheme.typography.bodySmall,
-        )
-    }
-    CopyRow(entry.id, label = stringResource(R.string.host_model_id), qr = true)
-    running?.endpoints?.forEach { endpoint ->
-        val where = stringResource(endpoint.network.words)
-        CopyRow(ModelEndpoints.api(endpoint.url, entry.id), label = stringResource(R.string.host_model_api_on, where), qr = true)
-        CopyRow(ModelEndpoints.browser(endpoint.url, entry.id), label = stringResource(R.string.host_model_browser_on, where), qr = true)
+private fun ModelDetails(entry: ModelEntry, running: ServeHost.State.Running?) {
+    CopyRow(entry.id, label = stringResource(R.string.host_model_id))
+    running?.endpoints?.firstOrNull()?.let { endpoint ->
+        CopyRow(ModelEndpoints.api(endpoint.url, entry.id), label = stringResource(R.string.host_model_api_on), qr = true)
+        CopyRow(ModelEndpoints.browser(endpoint.url, entry.id), label = stringResource(R.string.host_model_browser_on), qr = true)
     }
 }
 
@@ -600,7 +591,7 @@ private fun ConnectPanel(server: ServeHost.State, settings: HostSettings, key: A
             Divider()
             Text(stringResource(R.string.connect_app_title), style = MaterialTheme.typography.titleSmall)
             ConnectSetup(running, key, installed, model)
-            MoreWaysToConnect(running, installed, settings, model)
+            MoreWaysToConnect(running)
         }
     }
     confirming?.let { mode ->
@@ -667,7 +658,7 @@ private fun ConnectSetup(running: ServeHost.State.Running, key: ApiKey?, install
     val context = LocalContext.current
     val status by model.status.collectAsState()
     val base = running.endpoints.first().url
-    val ids = installed.map { requestId(it, installed) }
+    val ids = installed.byModelAndWindow().map { requestId(it, installed) }
     val suggested = status?.resident?.firstNotNullOfOrNull { r -> installed.firstOrNull { it.id == r.id } }?.let { requestId(it, installed) } ?: ids.first()
     var chosen by rememberSaveable { mutableStateOf<String?>(null) }
     val modelId = chosen?.takeIf { it in ids } ?: suggested
@@ -692,10 +683,10 @@ private fun ConnectSetup(running: ServeHost.State.Running, key: ApiKey?, install
     CopyRow(
         modelId,
         label = stringResource(if (ids.size > 1) R.string.connect_model_any else R.string.connect_model),
-        extra = if (ids.size > 1) {
+        before = if (ids.size > 1) {
             {
                 Box {
-                    Action(stringResource(R.string.action_change), { picking = true })
+                    RowIcon(Icons.Rounded.ExpandMore, stringResource(R.string.action_change), stringResource(R.string.connect_model)) { picking = true }
                     DropdownMenu(expanded = picking, onDismissRequest = { picking = false }) {
                         ids.forEach { id ->
                             DropdownMenuItem(text = { Text(id, style = Mono) }, onClick = {
@@ -712,79 +703,26 @@ private fun ConnectSetup(running: ServeHost.State.Running, key: ApiKey?, install
     )
 
     Text(stringResource(R.string.connect_example), style = MaterialTheme.typography.titleSmall)
-    // Shown with the key cut short; copied whole. One line per part of the command, never
-    // wrapped mid-header: it slides sideways instead.
-    Text(
-        ExampleRequest.curl(api, base, masked, modelId),
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-            .horizontalScroll(rememberScrollState())
-            .padding(12.dp),
-        style = Mono,
-        softWrap = false,
-    )
+    // Shown with the key cut short; copied whole.
+    CodeSample(ExampleRequest.curl(api, base, masked, modelId))
     FlowRow(horizontalArrangement = Arrangement.spacedBy(Dimens.row)) {
         Action(stringResource(R.string.connect_copy_request), { copy(context, ExampleRequest.curl(api, base, key?.secret, modelId), sensitive = true) })
         Action(stringResource(R.string.connect_share_setup), { model.shareText(ExampleRequest.settings(api, base, key?.secret, modelId)) })
     }
 }
 
-/**
- * Everything past the three fields, in one place: every model and what asking for it does,
- * the device's other addresses, an address per model for apps that cannot
- * choose one, and the setting Android apps need for plain HTTP.
- */
+/** The device's other addresses, and the setting Android apps need for plain HTTP. */
 @Composable
-private fun MoreWaysToConnect(running: ServeHost.State.Running, installed: List<ModelEntry>, settings: HostSettings, model: MainViewModel) {
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    val first = running.endpoints.first()
+private fun MoreWaysToConnect(running: ServeHost.State.Running) {
+    val context = LocalContext.current
     Expandable(stringResource(R.string.connect_more), stringResource(R.string.connect_more_hint)) {
-        ApiModels(installed, model, settings.memoryLimit, first.url)
         running.endpoints.drop(1).forEach { endpoint ->
             CopyRow(endpoint.url, label = stringResource(R.string.connect_other_address, stringResource(endpoint.network.words)), qr = true)
         }
         Text(stringResource(R.string.connect_local_title), style = MaterialTheme.typography.titleSmall)
-        Text(stringResource(R.string.connect_local_body), style = MaterialTheme.typography.bodySmall, color = muted)
-        CopyRow(CLEARTEXT_CONFIG)
-    }
-}
-
-/**
- * How another app reaches each model: every model shares the one address and is chosen by
- * the request's "model" field. Each row is the ID to send, whether it is in memory, and what
- * asking for it does now; an app that cannot set the field gets a model's own address.
- */
-@Composable
-private fun ApiModels(installed: List<ModelEntry>, model: MainViewModel, limit: Int, base: String) {
-    val status by model.status.collectAsState()
-    val resident = status?.resident.orEmpty()
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    Column(verticalArrangement = Arrangement.spacedBy(Dimens.row)) {
-        Text(stringResource(R.string.connect_models_title), style = MaterialTheme.typography.titleSmall)
-        Text(stringResource(R.string.connect_models_note), style = MaterialTheme.typography.bodySmall, color = muted)
-        val budget = memoryBudget()
-        installed.forEach { entry ->
-            val id = requestId(entry, installed)
-            val evicted = evictedBy(entry, resident, installed, limit, budget)
-            val state = when {
-                resident.any { it.id == entry.id } -> stringResource(R.string.connect_model_in_memory)
-                evicted != null -> stringResource(
-                    R.string.connect_model_swaps,
-                    installed.firstOrNull { it.id == evicted.id }?.let { requestId(it, installed) } ?: evicted.id,
-                )
-                else -> stringResource(R.string.connect_model_loads)
-            }
-            CopyRow(id, label = state)
-        }
-        Text(stringResource(R.string.connect_models_queue), style = MaterialTheme.typography.bodySmall, color = muted)
-        Expandable(stringResource(R.string.connect_model_address_title)) {
-            Text(stringResource(R.string.connect_model_address_note), style = MaterialTheme.typography.bodySmall, color = muted)
-            installed.forEach { entry ->
-                CopyRow(base.removeSuffix("/v1").trimEnd('/') + "/models/" + requestId(entry, installed) + "/v1", label = ModelNames.shown(entry, installed))
-            }
-        }
+        Text(stringResource(R.string.connect_local_body), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        CodeSample(CLEARTEXT_CONFIG)
+        Action(stringResource(R.string.action_copy), { copy(context, CLEARTEXT_CONFIG) }, Modifier.offset(x = -ACTION_INSET))
     }
 }
 
@@ -836,9 +774,10 @@ private const val KEY_HEAD = 6
 private const val KEY_TAIL = 4
 
 /**
- * Memory and startup, in one place: the memory limit, unloading idle models, and which models
- * hosting loads when it starts. Startup loads at most the memory limit, in the order shown;
- * a selection past it says it will not load.
+ * Memory and startup, in one place: whether several models may stay in memory, unloading idle
+ * ones, and which hosting loads when it starts. How many fit is the engine's to work out from
+ * what each needs, so the choice is yes or no, not a count (the count is still what is stored).
+ * Startup loads as many as may be in memory, in the order shown; a selection past that says so.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -853,14 +792,10 @@ private fun MemorySheet(installed: List<ModelEntry>, settings: HostSettings, run
             verticalArrangement = Arrangement.spacedBy(Dimens.row),
         ) {
             Text(stringResource(R.string.memory_title), style = MaterialTheme.typography.titleLarge)
-            MenuRow(
-                stringResource(R.string.host_fact_limit),
-                stringResource(R.string.memory_limit_note),
-                options = Choices.RESIDENT_MODELS.map { it to pluralStringResource(R.plurals.memory_limit_models, it, it) },
-                selected = settings.maxResidentModels,
-                onSelect = { count -> model.update { it.copy(maxResidentModels = count, threads = if (count > 1) 0 else it.threads) } },
-            )
             // Said before the choice, not after it: more than one model means Automatic threads.
+            SwitchRow(stringResource(R.string.memory_several), stringResource(R.string.memory_several_note), settings.memoryLimit > 1) { on ->
+                model.update { it.copy(maxResidentModels = if (on) Choices.RESIDENT_MODELS.last else 1, threads = if (on) 0 else it.threads) }
+            }
             Note(stringResource(R.string.memory_threads_note))
             MenuRow(
                 stringResource(R.string.settings_unload),
@@ -875,18 +810,19 @@ private fun MemorySheet(installed: List<ModelEntry>, settings: HostSettings, run
             // Every saved choice, in the order startup takes them, then the rest; the limit only
             // decides which of the chosen load, and says so beside the ones that will not.
             val order = settings.startupOrder { id -> installed.firstOrNull { it.id == id }?.id }
-            val shown = order.mapNotNull { id -> installed.firstOrNull { it.id == id } } + installed.filter { it.id !in order }
+            val shown = order.mapNotNull { id -> installed.firstOrNull { it.id == id } } + installed.byModelAndWindow().filter { it.id !in order }
+            val names = BuildName.of(installed.map { it.id })
             shown.forEach { entry ->
                 val position = order.indexOf(entry.id)
                 SwitchRow(
-                    ModelNames.shown(entry, installed),
+                    names.getValue(entry.id).model,
                     if (position >= settings.memoryLimit) {
                         stringResource(
                             R.string.memory_start_over,
-                            pluralStringResource(R.plurals.memory_limit_models, settings.memoryLimit, settings.memoryLimit),
+                            pluralStringResource(R.plurals.memory_models, settings.memoryLimit, settings.memoryLimit),
                         )
                     } else {
-                        processorLabel(entry.backend)
+                        buildWords(entry, names).ifEmpty { null }
                     },
                     position >= 0,
                 ) { on ->

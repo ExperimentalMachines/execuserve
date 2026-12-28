@@ -49,4 +49,4 @@ should regenerate its baseline (`./gradlew detektBaseline`) so the entry goes aw
 ## Reporting
 
 Bugs: open an issue with the phone, Android version, model file and the run from the
-Activity tab. Security issues: see [SECURITY.md](SECURITY.md), not a public issue.
+Requests tab. Security issues: see [SECURITY.md](SECURITY.md), not a public issue.

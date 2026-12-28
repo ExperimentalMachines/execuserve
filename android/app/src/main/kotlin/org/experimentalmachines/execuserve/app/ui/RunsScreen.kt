@@ -10,74 +10,104 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import org.experimentalmachines.execuserve.app.R
 import org.experimentalmachines.execuserve.app.text.Format
-import org.experimentalmachines.execuserve.catalog.ModelIds
-import org.experimentalmachines.execuserve.engine.Discrepancy
+import org.experimentalmachines.execuserve.catalog.BuildName
+import org.experimentalmachines.execuserve.engine.EngineStatus
 import org.experimentalmachines.execuserve.engine.JobRecord
-import org.experimentalmachines.execuserve.engine.Metrics
+import org.experimentalmachines.execuserve.engine.LaneState
+import org.experimentalmachines.execuserve.engine.ModelEntry
+import org.experimentalmachines.execuserve.engine.RunningJob
 import org.experimentalmachines.execuserve.host.Benchmark
-import org.experimentalmachines.execuserve.host.Heat
-import org.experimentalmachines.execuserve.host.ModelNames
+import org.experimentalmachines.execuserve.host.Mood
 import org.experimentalmachines.execuserve.host.Outcome
+import java.time.ZonedDateTime
 
 /**
- * Every request the server finished, across restarts: the one running now, then the most
- * recent, a page at a time.
+ * What the server has been doing: the last day, week or month in figures and over time, then
+ * every request in it, the one running first, then the most recent, a page at a time.
  */
 @Composable
 fun RunsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean) {
     val runs by model.runs.collectAsState()
     val installed by model.installed.collectAsState()
+    var period by rememberSaveable { mutableStateOf(Period.WEEK) }
+    // A build's id, or a model's name for every build of it.
     var filter by rememberSaveable { mutableStateOf<String?>(null) }
-    // A page at a time: the history keeps hundreds, and a look at the latest draws only those.
-    var limit by rememberSaveable(filter) { mutableIntStateOf(PAGE) }
+    var client by rememberSaveable { mutableStateOf<String?>(null) }
+    // A page at a time: the history keeps thousands, and a look at the latest draws only those.
+    var limit by rememberSaveable(filter, client, period) { mutableIntStateOf(PAGE) }
     var clearing by remember { mutableStateOf(false) }
-    val ordinary = remember(runs) { runs.filter { it.api != Benchmark.API } }
-    val shown = remember(ordinary, filter) { if (filter == null) ordinary else ordinary.filter { it.model == filter } }
-    val models = remember(ordinary) { ordinary.map { it.model }.distinct() }
-    val names = remember(models) { historyNames(models) }
+    val resumes = resumeCount()
+    val starts = remember(runs, period, resumes) { period.starts(ZonedDateTime.now()) }
+    val names = remember(runs) { BuildName.of(runs.map { it.model }.toSet()) }
+    val inPeriod = remember(runs, starts) {
+        val from = starts.first().toInstant().toEpochMilli()
+        runs.filter { it.api != Benchmark.API && it.finishedAtMs >= from }
+    }
+    val shown = remember(inPeriod, filter, client) {
+        inPeriod.filter { picked(it.model, names.getValue(it.model), filter) && client in setOf(null, it.client) }
+    }
     val page = remember(shown, limit) { shown.take(limit) }
+    val status by model.status.collectAsState()
+    val running = status?.running?.takeIf { picked(it.model, BuildName.of(it.model), filter) && client in setOf(null, it.client) }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(Modifier.fillMaxSize().then(if (wide) Modifier.widthIn(max = WIDE_LIST) else Modifier), contentPadding = padding) {
-            // What is happening now, above what has finished: a long request is not missing.
-            item(key = "now") { NowPanel(model, installed, Modifier.padding(bottom = Dimens.gap)) }
+            if (runs.isNotEmpty()) {
+                item(key = "dashboard") {
+                    Panel(modifier = Modifier.padding(bottom = Dimens.gap)) {
+                        Segments(Period.entries.map { it to stringResource(it.words) }, period) { period = it }
+                        Filters(inPeriod, names, filter, client, { filter = it }, { client = it })
+                        Dashboard(shown, period, starts, oneClient = client != null)
+                    }
+                }
+            }
             item(key = "head") {
-                RunsHead(
-                    count = shown.size,
-                    any = runs.isNotEmpty(),
-                    onExport = { model.exportRuns() },
-                    onClear = { clearing = true },
-                ) {
-                    if (models.size > 1) ModelFilter(models, names, filter) { filter = it }
+                RunsHead(count = shown.size, any = runs.isNotEmpty(), empty = shown.isEmpty() && running == null, onExport = { model.exportRuns() }, onClear = {
+                    clearing =
+                        true
+                })
+            }
+            // The one running is a request like the rest: first in the list, where it stays once finished.
+            running?.let { job ->
+                item(key = "running") {
+                    PanelPart { RunningRow(job, status, installed) { model.cancelJob(job.id) } }
                 }
             }
             // Each request is its own item, drawn as it scrolls in, inside one continuous card.
@@ -108,10 +138,13 @@ fun RunsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean) {
     }
 }
 
-/** The list's title, its count and actions, the model filter, or that there is nothing yet. */
+/** Whether the model filter, a build's id or a model's name, takes this build. */
+private fun picked(id: String, name: BuildName, filter: String?): Boolean = filter == null || filter == id || filter == name.model
+
+/** The list's title, its count and actions, or that there is nothing yet. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RunsHead(count: Int, any: Boolean, onExport: () -> Unit, onClear: () -> Unit, filters: @Composable () -> Unit) {
+private fun RunsHead(count: Int, any: Boolean, empty: Boolean, onExport: () -> Unit, onClear: () -> Unit) {
     PanelPart(top = true) {
         Column(Modifier.padding(top = Dimens.gutter), verticalArrangement = Arrangement.spacedBy(Dimens.row)) {
             // The count alone on its line and the actions under it: side by side they left the
@@ -123,10 +156,9 @@ private fun RunsHead(count: Int, any: Boolean, onExport: () -> Unit, onClear: ()
                     Action(stringResource(R.string.runs_clear), onClick = onClear, destructive = true)
                 }
             }
-            filters()
-            if (count == 0) {
+            if (empty) {
                 Text(
-                    stringResource(R.string.runs_none),
+                    stringResource(if (any) R.string.runs_none_match else R.string.runs_none),
                     Modifier.padding(bottom = Dimens.row),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -152,12 +184,113 @@ private fun RunsFoot(more: Int, onMore: () -> Unit) {
     }
 }
 
+/** Which model and which client: two buttons, each opening a list with what it holds. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ModelFilter(models: List<String>, names: Map<String, String>, filter: String?, onFilter: (String?) -> Unit) {
+private fun Filters(
+    runs: List<JobRecord>,
+    names: Map<String, BuildName>,
+    filter: String?,
+    client: String?,
+    onFilter: (String?) -> Unit,
+    onClient: (String?) -> Unit,
+) {
+    var picking by remember { mutableStateOf<Int?>(null) }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(Dimens.row)) {
-        ModelChip(stringResource(R.string.runs_all), filter == null) { onFilter(null) }
-        models.forEach { id -> ModelChip(names.getValue(id), filter == id) { onFilter(id) } }
+        PickButton(
+            names[filter]?.let {
+                inlineBuild(it)
+            } ?: filter ?: stringResource(R.string.runs_all),
+            filter != null,
+        ) { picking = R.string.runs_filter_model }
+        PickButton(client?.let { clientName(it) } ?: stringResource(R.string.runs_all_clients), client != null) { picking = R.string.runs_filter_client }
+    }
+    @Composable
+    fun count(n: Int) = pluralStringResource(R.plurals.requests, n, Format.count(n))
+    when (picking) {
+        R.string.runs_filter_model -> PickSheet(
+            stringResource(R.string.runs_filter_model),
+            buildList {
+                add(Pick(null, stringResource(R.string.runs_all), count(runs.size)))
+                runs.groupBy { names.getValue(it.model).model }.entries.sortedByDescending { it.value.size }.forEach { (name, its) ->
+                    val builds = its.groupBy { it.model }.entries.sortedByDescending { it.value.size }
+                    // One build is the model itself; several are the model, then each of them under it.
+                    if (builds.size == 1) {
+                        add(
+                            Pick(
+                                builds.single().key,
+                                name,
+                                listOf(buildWords(names.getValue(builds.single().key)), count(its.size)).filter {
+                                    it.isNotEmpty()
+                                }.joinToString(" · "),
+                            ),
+                        )
+                    } else {
+                        add(Pick(name, name, listOf(pluralStringResource(R.plurals.builds, builds.size, builds.size), count(its.size)).joinToString(" · ")))
+                        builds.forEach { (id, runs) -> add(Pick(id, buildWords(names.getValue(id)).ifEmpty { id }, count(runs.size), under = name)) }
+                    }
+                }
+            },
+            filter,
+            onPick = onFilter,
+            onDismiss = { picking = null },
+        )
+        R.string.runs_filter_client -> PickSheet(
+            stringResource(R.string.runs_filter_client),
+            listOf(Pick(null, stringResource(R.string.runs_all_clients), count(runs.size))) +
+                runs.groupBy { it.client }.entries.sortedByDescending { it.value.size }.map { (name, its) -> Pick(name, clientName(name), count(its.size)) },
+            client,
+            onPick = onClient,
+            onDismiss = { picking = null },
+        )
+    }
+}
+
+@Composable
+private fun inlineBuild(name: BuildName): String = listOf(name.model, buildWords(name)).filter { it.isNotEmpty() }.joinToString(" · ")
+
+/** What a filter is set to, and that it opens. */
+@Composable
+private fun PickButton(label: String, chosen: Boolean, onClick: () -> Unit) {
+    FilterChip(
+        selected = chosen,
+        onClick = onClick,
+        label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        trailingIcon = { Chevron(false, 18.dp) },
+        colors = chipColors(),
+    )
+}
+
+/** One choice of a [PickSheet]; [under] names the choice it is a part of. */
+private class Pick(val value: String?, val title: String, val detail: String, val under: String? = null)
+
+/** A list to choose one thing from, with a search once it is longer than a look takes. */
+@Composable
+private fun PickSheet(title: String, picks: List<Pick>, selected: String?, onPick: (String?) -> Unit, onDismiss: () -> Unit) {
+    var query by remember { mutableStateOf("") }
+    ActionsSheet(onDismiss) {
+        Text(title, Modifier.padding(horizontal = 20.dp, vertical = 4.dp), style = MaterialTheme.typography.titleLarge)
+        if (picks.size > SEARCH_FROM) SearchField(query, { query = it }, Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+        val hits = picks.filter { found(query, it.title, it.detail, it.value, it.under) }
+        // With what it is a part of, or a build would be listed without its model's name.
+        picks.filter { pick -> pick in hits || hits.any { it.under != null && it.under == pick.value } }.forEach { pick ->
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = Dimens.touch)
+                    .selectable(pick.value == selected, role = Role.RadioButton) {
+                        onPick(pick.value)
+                        onDismiss()
+                    }
+                    .padding(start = if (pick.under != null) 40.dp else 20.dp, end = 20.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Dimens.gap),
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(pick.title, style = if (pick.under != null) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleSmall)
+                    Text(pick.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (pick.value == selected) Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(20.dp))
+            }
+        }
     }
 }
 
@@ -183,180 +316,84 @@ private fun PanelPart(top: Boolean = false, bottom: Boolean = false, content: @C
     }
 }
 
-/** History names: the alias, or the full id where two exports share it (see [ModelNames.shown]). */
-internal fun historyNames(ids: Collection<String>): Map<String, String> = ModelNames.shown(ids) { ModelIds.aliasesFor(it).firstOrNull() }
-
-/** A model filter; a full id is cut in the middle, so the window at its end still shows. */
+/** One request: which model, how it ended and for whom at a glance; where its time went on a tap. */
 @Composable
-private fun ModelChip(label: String, selected: Boolean, onClick: () -> Unit) {
-    FilterChip(
-        selected = selected,
-        onClick = onClick,
-        label = { Text(label, maxLines = 1, overflow = TextOverflow.MiddleEllipsis, modifier = Modifier.widthIn(max = 200.dp)) },
-        colors = FilterChipDefaults.filterChipColors(
-            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-            selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
-        ),
-    )
-}
-
-/** One run: what happened and how long it took at a glance; each phase and every check on a tap. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-fun RunRow(run: JobRecord, name: String) {
-    val tones = LocalTones.current
+private fun RunRow(run: JobRecord, name: BuildName) {
     var open by rememberSaveable(run.id) { mutableStateOf(false) }
     val outcome = Outcome.of(run)
-    val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    val checks = remember(run) { Metrics.discrepancies(run) }
     Column {
         Divider()
-        Column(
-            Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = Dimens.row),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Dimens.row)) {
-                Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                Chevron(open, 18.dp)
-            }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(stringResource(outcome.words), style = MaterialTheme.typography.labelLarge, color = tones.of(outcome.mood).color)
-                Text(Format.duration(run.totalMs), style = MaterialTheme.typography.bodySmall, color = muted)
-                Text(
-                    remember(run.finishedAtMs) {
-                        Format.dateTime(run.finishedAtMs)
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = muted,
-                )
-            }
-            // Only the rates that were measured: a request that failed or wrote one token has fewer.
-            val rates = listOfNotNull(
-                run.prefillTokensPerSecond.takeIf { it > 0 }?.let { stringResource(R.string.chat_prefill, Format.rate(it)) },
-                run.decodeTokensPerSecond.takeIf { it > 0 }?.let { stringResource(R.string.chat_decode, Format.rate(it)) },
-            )
-            if (rates.isNotEmpty()) Text(rates.joinToString(" · ") { it.replace(' ', '\u00A0') }, style = MaterialTheme.typography.bodySmall, color = muted)
-            Text(clientName(run.client), style = MaterialTheme.typography.bodySmall, color = muted)
-            if (open) RunDetail(run, checks)
-        }
+        RunSummary(
+            name,
+            Format.duration(run.totalMs),
+            LocalTones.current.of(outcome.mood).color,
+            stringResource(outcome.words),
+            listOf(clientName(run.client), remember(run.finishedAtMs) { Format.dateTime(run.finishedAtMs) }),
+            Modifier.clickable { open = !open },
+        ) { Chevron(open, 18.dp) }
+        if (open) RunDetail(run)
     }
 }
 
+/** The request running now: what it is doing, for how long, how many wait behind it, and Cancel. */
 @Composable
-private fun RunDetail(run: JobRecord, checks: List<Discrepancy>) {
-    val tones = LocalTones.current
-    Column(Modifier.padding(top = Dimens.row), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Line(stringResource(R.string.detail_model), run.model, mono = true)
-        Line(stringResource(R.string.phase_queue), Format.duration(run.queueMs))
-        if (run.loadMs > 0) Line(stringResource(R.string.phase_load), Format.duration(run.loadMs))
-        Line(
-            stringResource(R.string.phase_prompt),
-            stringResource(
-                R.string.phase_value,
-                Format.duration(run.prefillMs),
-                Format.count(run.promptTokens - run.cachedTokens),
-                Format.rate(run.prefillTokensPerSecond),
-            ),
-        )
-        if (run.firstTokenMs > 0) Line(stringResource(R.string.phase_first_token), Format.duration(run.firstTokenMs))
-        if (run.decodeMs > 0) {
-            Line(
-                stringResource(R.string.phase_writing),
-                stringResource(R.string.phase_value, Format.duration(run.decodeMs), Format.count(run.completionTokens), Format.rate(run.decodeTokensPerSecond)),
-            )
+private fun RunningRow(job: RunningJob, status: EngineStatus?, installed: List<ModelEntry>, onCancel: () -> Unit) {
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(job.id) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(TICK_MS)
         }
-        Line(stringResource(R.string.phase_total), Format.duration(run.totalMs))
-        Line(stringResource(R.string.fact_cached), pluralStringResource(R.plurals.tokens, run.cachedTokens, Format.count(run.cachedTokens)))
-        Line(
-            stringResource(R.string.fig_device),
-            listOfNotNull(
-                run.threads?.let { pluralStringResource(R.plurals.run_threads, it, it) },
-                stringResource(Heat.of(run.thermal).words),
-                run.batteryPercent?.let { stringResource(if (run.charging) R.string.fig_battery_charging else R.string.fig_battery, it) },
-            ).joinToString(", "),
-        )
-        if (run.api.isNotEmpty()) {
-            Line("API", stringResource(R.string.run_api, run.api, stringResource(if (run.stream) R.string.run_streamed else R.string.run_whole)))
-        }
-        Line(stringResource(R.string.detail_id), run.id, mono = true)
-        // What the run's own figures say about each other.
-        if (run.estimatedPromptTokens > 0) {
-            Note(
-                stringResource(R.string.check_estimated, Format.count(run.estimatedPromptTokens), Format.count(run.promptTokens)),
-                MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        checks.forEach { check ->
-            Note(
-                stringResource(
-                    when (check) {
-                        Discrepancy.DECODE_CLOCKS -> R.string.check_decode_clocks
-                        Discrepancy.PHASES_EXCEED_FIRST_TOKEN -> R.string.check_phases
-                        Discrepancy.FIRST_TOKEN_AFTER_END -> R.string.check_first_token
-                        Discrepancy.CACHE_EXCEEDS_PROMPT -> R.string.check_cache
-                    },
-                ),
-                tones.attention.color,
-            )
-        }
+    }
+    val words = when (status?.lane) {
+        LaneState.LOADING -> R.string.now_loading
+        LaneState.PREFILLING -> R.string.now_reading
+        else -> R.string.now_writing
+    }
+    val waiting = status?.queued ?: 0
+    Column {
+        Divider()
+        RunSummary(
+            BuildName.of(installed.map { it.id }.toSet() + job.model).getValue(job.model),
+            // Whole seconds: tenths would flicker.
+            Format.span((now - job.startedAtMs).coerceAtLeast(0)),
+            LocalTones.current.of(Mood.WORKING).color,
+            stringResource(words),
+            listOfNotNull(clientName(job.client), if (waiting > 0) pluralStringResource(R.plurals.now_waiting, waiting, waiting) else null),
+        ) { Action(stringResource(R.string.action_cancel), onCancel) }
     }
 }
 
-/** A label and a value in one aligned column; ids and model names, which are copied, in the mono. */
+/** The lines every request has: its model and time, its build, then its state in colour and [facts]. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Line(label: String, value: String, mono: Boolean = false) {
-    Row(horizontalArrangement = Arrangement.spacedBy(Dimens.gap)) {
-        Text(label, Modifier.width(LABEL_WIDTH), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, Modifier.weight(1f), style = if (mono) Mono else MaterialTheme.typography.bodySmall)
+private fun RunSummary(
+    name: BuildName,
+    time: String,
+    tone: Color,
+    state: String,
+    facts: List<String>,
+    modifier: Modifier = Modifier,
+    trailing: @Composable () -> Unit,
+) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(Modifier.fillMaxWidth().then(modifier).padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Dimens.row)) {
+            Text(name.model, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            Text(time, style = MaterialTheme.typography.bodyMedium)
+            trailing()
+        }
+        val build = buildWords(name)
+        if (build.isNotEmpty()) Text(build, style = MaterialTheme.typography.bodySmall, color = muted)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+            Dot(tone, 8.dp)
+            Text(state, style = MaterialTheme.typography.labelMedium, color = tone)
+            facts.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = muted) }
+        }
     }
-}
-
-@Composable
-private fun Note(text: String, color: androidx.compose.ui.graphics.Color) {
-    Text(text, style = MaterialTheme.typography.bodySmall, color = color)
 }
 
 private const val PAGE = 25
 private val WIDE_LIST = 760.dp
-private val LABEL_WIDTH = 112.dp
-
-/** What the lane is doing, in the words the live panel uses. */
-private fun phaseWords(lane: org.experimentalmachines.execuserve.engine.LaneState): Int = when (lane) {
-    org.experimentalmachines.execuserve.engine.LaneState.LOADING -> R.string.now_loading
-    org.experimentalmachines.execuserve.engine.LaneState.PREFILLING -> R.string.now_reading
-    else -> R.string.now_writing
-}
-
-/** The request running or the model loading now, how many wait, and Cancel; only while the lane is busy or anything waits. */
-@Composable
-private fun NowPanel(model: MainViewModel, installed: List<org.experimentalmachines.execuserve.engine.ModelEntry>, modifier: Modifier = Modifier) {
-    val status by model.status.collectAsState()
-    val current = status ?: return
-    val job = current.running
-    val waiting = current.queued
-    // A load with no request behind it (startup, Load) and requests waiting with none running
-    // yet are work too: the panel shows whenever the lane is busy or anything waits.
-    val loading = current.lane == org.experimentalmachines.execuserve.engine.LaneState.LOADING
-    if (job == null && waiting == 0 && !loading) return
-    fun nameOf(id: String) = installed.firstOrNull { it.id == id }?.let { org.experimentalmachines.execuserve.host.ModelNames.shown(it, installed) } ?: id
-    val phase = stringResource(phaseWords(current.lane))
-    Panel(
-        stringResource(R.string.now_title),
-        modifier,
-        trailing = { job?.let { Action(stringResource(R.string.action_cancel), { model.cancelJob(it.id) }) } },
-    ) {
-        (job?.model ?: current.loading)?.let { Text(nameOf(it), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium) }
-        if (job != null || loading) {
-            Text(
-                listOfNotNull(phase, job?.let { clientName(it.client) }).joinToString(" · "),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Text(
-            pluralStringResource(R.plurals.now_waiting, waiting, waiting),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
+private const val SEARCH_FROM = 8
+private const val TICK_MS = 1_000L

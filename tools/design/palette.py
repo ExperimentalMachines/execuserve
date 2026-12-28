@@ -10,6 +10,7 @@ PALETTES = {
         failed="#B01652", failedContainer="#FBDCE7", onFailedContainer="#5E0A2B",
         background="#F3F4F7", onBackground="#262626", surface="#FFFFFF", onSurface="#262626",
         surfaceVariant="#ECEDF1", onSurfaceVariant="#5B5F67", surfaceContainer="#F3F4F7",
+        chartLoad="#00897B", chartPrompt="#2B57BF", chartWriting="#C2410C", chartNotCompleted="#B01652",
         outline="#868D9A", outlineVariant="#E2E4E9",
     ),
     "dark": dict(
@@ -20,6 +21,7 @@ PALETTES = {
         failed="#F7BFD5", failedContainer="#5A1330", onFailedContainer="#FFD9E6",
         background="#121212", onBackground="#ECECEC", surface="#1C1C1E", onSurface="#ECECEC",
         surfaceVariant="#2A2A2D", onSurfaceVariant="#CCCED2", surfaceContainer="#242427",
+        chartLoad="#1FA896", chartPrompt="#6F93EA", chartWriting="#E8623F", chartNotCompleted="#E0558C",
         outline="#747A84", outlineVariant="#3A3A40",
     ),
 }

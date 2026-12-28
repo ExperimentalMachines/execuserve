@@ -24,6 +24,8 @@ data class ModelEntry(
      * a file copied in by hand: a `.pte` does not say which delegates it holds.
      */
     val backend: String? = null,
+    /** How the weights were quantized, in the exporter's words, when it said. */
+    val quantization: String? = null,
 )
 
 /** Where the engine finds models. Implemented by the catalog over the models directory. */

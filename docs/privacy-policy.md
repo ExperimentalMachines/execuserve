@@ -45,7 +45,7 @@ We do not sell, rent or share data, because we do not collect it.
 Everything ExecuServe keeps is on your phone, so you delete it there; there is nothing for
 us to delete, because we hold nothing. In the app:
 
-- **Run history:** Activity → **Clear**. It is also removed on its own after 30 days or
+- **Run history:** Requests → **Clear all**. It is also removed on its own after 30 days or
   10,000 requests.
 - **Models:** Library → **Delete** on each model, which removes its files.
 - **API keys:** Settings → API keys → **Revoke**.

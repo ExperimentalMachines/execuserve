@@ -91,7 +91,6 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     val installed = graph.models.installed
     val problems = graph.models.problems
     val downloads = graph.downloader.state
-    val modelsFolder: String = graph.models.directory.absolutePath
 
     /** Each lab's picture, once fetched; [showLab] asks for one. */
     val labImages = graph.labs.images
@@ -361,6 +360,8 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun load(id: String) = viewModelScope.launch { graph.host.load(id) }
+
+    suspend fun timeLeftMs(key: ApiKey): Long? = graph.host.timeLeftMs(key)
 
     /** Loads a model that failed before, setting its recorded failure aside. */
     fun retry(id: String) = viewModelScope.launch { graph.host.retry(id) }
