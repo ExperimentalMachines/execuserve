@@ -15,9 +15,19 @@ object Recommended {
     data class Pick(val repo: String, val path: String, val name: String, val reason: Reason)
 
     val picks = listOf(
-        Pick("${HfCatalog.ORG}/LFM2.5-1.2B-Instruct-q8kv-ExecuTorch", "xnnpack/LFM2.5-1.2B-Instruct-q8kv-8da4w-gptq-32k.pte", "LFM2.5 1.2B Instruct", Reason.QUICK),
+        Pick(
+            "${HfCatalog.ORG}/LFM2.5-1.2B-Instruct-q8kv-ExecuTorch",
+            "xnnpack/LFM2.5-1.2B-Instruct-q8kv-8da4w-gptq-32k.pte",
+            "LFM2.5 1.2B Instruct",
+            Reason.QUICK,
+        ),
         Pick("${HfCatalog.ORG}/LFM2.5-2.6B-q8kv-ExecuTorch", "xnnpack/LFM2.5-2.6B-q8kv-8da4w-gptq-32k.pte", "LFM2.5 2.6B", Reason.STRONGER),
-        Pick("${HfCatalog.ORG}/Llama-3.2-1B-Instruct-q8kv-ExecuTorch", "xnnpack/Llama-3.2-1B-Instruct-q8kv-8da4w-gptq-32k.pte", "Llama 3.2 1B Instruct", Reason.COMPACT),
+        Pick(
+            "${HfCatalog.ORG}/Llama-3.2-1B-Instruct-q8kv-ExecuTorch",
+            "xnnpack/Llama-3.2-1B-Instruct-q8kv-8da4w-gptq-32k.pte",
+            "Llama 3.2 1B Instruct",
+            Reason.COMPACT,
+        ),
         Pick("${HfCatalog.ORG}/Qwen3-1.7B-q8kv-ExecuTorch", "xnnpack/Qwen3-1.7B-q8kv-8da4w-gptq-4k.pte", "Qwen3 1.7B", Reason.THINKS),
     )
 

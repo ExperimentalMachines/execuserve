@@ -19,6 +19,12 @@ class RecommendedTest {
         assertEquals(listOf("LFM2.5 1.2B Instruct", "LFM2.5 2.6B", "Llama 3.2 1B Instruct"), found.map { it.first.name })
         assertEquals(true, Recommended.picks.all { it.path.startsWith("${HfCatalog.BACKEND}/") })
         // Each pick's repository and file are the same 8-bit-cache build.
-        assertEquals(true, Recommended.picks.all { "-q8kv-" in it.repo && it.path.startsWith("${HfCatalog.BACKEND}/${it.repo.substringAfter('/').removeSuffix("-ExecuTorch")}-") })
+        assertEquals(
+            true,
+            Recommended.picks.all {
+                val build = it.repo.substringAfter('/').removeSuffix("-ExecuTorch")
+                "-q8kv-" in it.repo && it.path.startsWith("${HfCatalog.BACKEND}/$build-")
+            },
+        )
     }
 }
