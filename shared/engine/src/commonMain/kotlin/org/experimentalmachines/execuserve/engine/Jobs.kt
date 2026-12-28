@@ -12,9 +12,10 @@ import kotlin.concurrent.Volatile
 
 /**
  * Who is asking. [id] is the limit bucket: an API key's id, or one shared bucket for
- * unauthenticated loopback callers. [label] is what the request log shows.
+ * unauthenticated loopback callers. [label] is what the request log shows. [hourlyMs] is how
+ * long it may hold the lane in an hour, or null for no limit ([PhoneTime]).
  */
-data class ClientId(val id: String, val label: String)
+data class ClientId(val id: String, val label: String, val hourlyMs: Long? = null)
 
 sealed interface PromptInput {
     /** Rendered through the model family's chat template. */
@@ -68,9 +69,13 @@ enum class FailureKind {
     RUNTIME,
     SHUTTING_DOWN,
     OVERHEATED,
+
+    /** Its key's phone time ran out while it waited. */
+    OUT_OF_TIME,
 }
 
-data class Failure(val kind: FailureKind, val message: String)
+/** @property retryAfterMs when trying again could work, where that is known. */
+data class Failure(val kind: FailureKind, val message: String, val retryAfterMs: Long? = null)
 
 sealed interface JobEvent {
     /** The job reached the lane and its model is resident. */
@@ -97,6 +102,7 @@ sealed interface JobEvent {
 sealed class Refusal(message: String) : Exception(message) {
     class QueueFull(message: String, val retryAfterMs: Long) : Refusal(message)
     class ClientLimit(message: String, val retryAfterMs: Long) : Refusal(message)
+    class OutOfTime(message: String, val retryAfterMs: Long) : Refusal(message)
     class UnknownModel(val requested: String, val installed: List<String>) : Refusal("Model '$requested' is not installed")
     class Unsupported(message: String, val param: String) : Refusal(message)
     class Invalid(message: String, val param: String? = null) : Refusal(message)

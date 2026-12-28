@@ -18,10 +18,13 @@ class ModelMemoryTest {
         // Never below what the phone measured, and not far above it: erring high is the point.
         assertTrue(small in (1.06 * gib).toLong()..(1.06 * 1.2 * gib).toLong(), "$small")
         assertTrue(large in (7.55 * gib).toLong()..(7.55 * 1.1 * gib).toLong(), "$large")
-        // A 12 GB phone can spare about 7.3 GiB: the 32k build does not fit, the 2k one does.
+        // A 12 GB phone can spare about 7.3 GiB: the 32k build is a risk there and loads all the
+        // same, the 2k one is not. On a phone with 6 GB in all it could never be held.
         val total = 11L * gib
-        assertEquals(ModelMemory.Fit.WONT_FIT, ModelMemory.fit(large, total, 6 * gib))
+        assertEquals(ModelMemory.Fit.RISKY, ModelMemory.fit(large, total, 6 * gib))
         assertEquals(ModelMemory.Fit.COMFORTABLE, ModelMemory.fit(small, total, 6 * gib))
+        assertEquals(ModelMemory.Fit.TIGHT, ModelMemory.fit(small, total, gib))
+        assertEquals(ModelMemory.Fit.WONT_FIT, ModelMemory.fit(large, 6 * gib, 5 * gib))
     }
 
     @Test
@@ -84,5 +87,22 @@ class ModelMemoryTest {
         val int8 = ModelMemory.needFor(base.copy(id = "llama-3.2-1b-instruct-q8kv-8da4w-gptq-8k"))!!
         // The f32kv id states a float cache outright, so it must need more than the same file tagged q8kv.
         assertEquals(16L * 8 * 8192 * (2 * 64 * 4 - 2 * (64 + 8)), float - int8)
+    }
+
+    /** Resident memory after a load and a 1,900-token prompt, emulator, 2026-12-28 (KiB from /proc). */
+    @Test
+    fun anEightBitCacheIsCountedAsOneAndSlidingLayersAreNot() {
+        fun near(id: String, window: Int, file: Long, measuredKib: Long, slack: Double) {
+            val need = ModelMemory.needBytes(id, window, file)!!
+            val measured = measuredKib * 1024
+            assertTrue(need >= measured * 0.95 && need <= measured * slack, "$id: $need against $measured")
+        }
+        near("qwen2.5-0.5b-instruct-q8kv-8da4w-gptq-32k", 32_768, 449_034_496, 809_724 + 186_840, 1.1)
+        near("gemma-3-1b-it-q8kv-8da4w-gptq-32k", 32_768, 1_135_318_400, 931_428 + 157_772, 1.4)
+        near("smollm2_135m_xnnpack_8da8w", 16_384, 173_005_952, 1_014_520 + 157_100, 1.1)
+        near("gemma-3-1b-it-f32kv-8da4w-gptq-32k", 32_768, 1_135_230_848, 1_159_868 + 157_680, 1.35)
+        // The install's id says which cache the build has, where its source names only the model.
+        val entry = ModelEntry("qwen3-1.7b-q8kv-8da4w-gptq-32k", ModelFiles("/m", "/t"), sizeBytes = file, contextLength = 32_768, source = "Qwen/Qwen3-1.7B")
+        assertEquals(ModelMemory.needBytes(entry.id, 32_768, file), ModelMemory.needFor(entry))
     }
 }

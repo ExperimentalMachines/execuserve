@@ -23,7 +23,7 @@ internal data class Released(val content: String = "", val reasoning: String = "
  *    text, and in pieces. Anything that could still grow into a template marker or one of
  *    the request's `stop` strings is held back until it becomes one or cannot.
  * 2. **Discipline.** The 1.4.0 runner ignores its token budget and has no repetition
- *    penalty. One callback is one token, so the budget is counted here, and a run of
+ *    penalty. A callback is a token, so the budget is counted here, and a run of
  *    [MAX_TOKEN_RUT] identical fragments (a greedy model in a rut, measured on SmolLM3)
  *    ends the generation.
  * 3. **Reasoning.** A leading `<think>...</think>` goes to `reasoning_content`.
@@ -49,8 +49,16 @@ internal class TokenPipeline(
     private val splitter = ReasoningSplitter(startsInThought)
     private val guard = ToolCallGuard(toolsOffered)
 
-    /** Callbacks received, which is the number of tokens generated. */
+    /**
+     * Callbacks received: one a token, except that a character spread over several tokens (most
+     * emoji) arrives as one. The budget and the live figures count these; the finished reply
+     * takes the runtime's own count when it has one.
+     */
     var tokens = 0
+        private set
+
+    /** Callbacks that came after the end, neither counted nor released. */
+    var late = 0
         private set
 
     /** The model ended its turn with the template's own marker: the only clean end. */
@@ -73,9 +81,14 @@ internal class TokenPipeline(
     var stoppedBy: String? = null
         private set
 
-    /** The budget or the rut guard ended it. */
+    /** The budget, the rut guard or [cutHere] ended it. */
     var cut = false
         private set
+
+    /** Ends the reply after what it has so far, as its budget would. */
+    fun cutHere() {
+        cut = true
+    }
 
     val content = StringBuilder()
     val reasoning = StringBuilder()
@@ -89,7 +102,10 @@ internal class TokenPipeline(
     fun accept(fragment: String): Released {
         // The runner can deliver one more token after it was asked to stop, past the budget or
         // after the end: neither counted nor released (codex review).
-        if (cut || end >= 0) return Released.NONE
+        if (cut || end >= 0) {
+            late++
+            return Released.NONE
+        }
         tokens++
         repeats = if (fragment == lastFragment) repeats + 1 else 0
         lastFragment = fragment

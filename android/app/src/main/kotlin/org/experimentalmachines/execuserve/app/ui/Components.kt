@@ -26,10 +26,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -37,11 +39,18 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -76,6 +85,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -209,8 +219,8 @@ fun OutlineButton(text: String, onClick: () -> Unit) {
 }
 
 /**
- * A value to copy: an address, a key, a command. The value wraps under its own width; it
- * never runs under the buttons.
+ * A value to copy: what it is, the value, then QR and Copy as icons at the end of the row,
+ * the same everywhere. [extra] actions go under it.
  */
 @Composable
 fun CopyRow(
@@ -221,7 +231,9 @@ fun CopyRow(
     extra: (@Composable () -> Unit)? = null,
     qr: Boolean = false,
     sensitive: Boolean = false,
-    /** Under the label: what the value is or may do. */
+    /** An icon before QR and Copy, such as the list to change the value from. */
+    before: (@Composable () -> Unit)? = null,
+    /** Under the value: what it is or may do. */
     note: (@Composable () -> Unit)? = null,
 ) {
     val context = LocalContext.current
@@ -243,32 +255,49 @@ fun CopyRow(
     } else {
         Mono
     }
-    val actions: @Composable () -> Unit = {
-        extra?.invoke()
-        Action(stringResource(if (copied == true) R.string.copied else R.string.action_copy), onClick = {
+    val icons: @Composable () -> Unit = {
+        before?.invoke()
+        if (qr) RowIcon(Icons.Rounded.QrCode2, stringResource(R.string.action_show_qr), label) { showQr = true }
+        RowIcon(
+            if (copied == true) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+            stringResource(if (copied == true) R.string.copied else R.string.action_copy),
+            label,
+        ) {
             copied = copy(context, value, sensitive, notifyFailure = !qr)
             if (copied == false && qr) showQr = true
-        })
-        if (qr) Action(stringResource(R.string.action_show_qr), onClick = { showQr = true })
-    }
-    // With large text the value keeps the full width and the actions go under it, so an
-    // address never breaks before its port to make room for a button.
-    if (largeText() || qr) {
-        Column(Modifier.fillMaxWidth()) {
-            Text(shown, style = style)
-            if (label != null) Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            note?.invoke()
-            FlowRow(Modifier.offset(x = -ACTION_INSET)) { actions() }
         }
-    } else {
+    }
+    // With large text the value keeps the full width and the buttons go under it, so an
+    // address never breaks before its port to make room for them.
+    val under = largeText()
+    Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().heightIn(min = Dimens.touch), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(shown, style = style)
                 if (label != null) Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(breakable(shown), style = style)
                 note?.invoke()
             }
-            actions()
+            if (!under) Row { icons() }
         }
+        if (under || extra != null) {
+            FlowRow(Modifier.offset(x = -ACTION_INSET), itemVerticalAlignment = Alignment.CenterVertically) {
+                extra?.invoke()
+                if (under) icons()
+            }
+        }
+    }
+}
+
+/** A quiet icon button in a row, named for what it does and [of] what. */
+@Composable
+internal fun RowIcon(icon: ImageVector, action: String, of: String?, onClick: () -> Unit) {
+    IconButton(onClick = onClick) {
+        Icon(
+            icon,
+            contentDescription = listOfNotNull(action, of).joinToString(": "),
+            modifier = Modifier.size(20.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -299,7 +328,14 @@ val ACTION_INSET = 12.dp
 
 /** A row that opens to show detail; technical content lives here rather than on top. */
 @Composable
-fun Expandable(title: String, subtitle: String? = null, leading: (@Composable () -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
+fun Expandable(
+    title: String,
+    subtitle: String? = null,
+    leading: (@Composable () -> Unit)? = null,
+    /** For a row that is a thing (a model) rather than a heading for more about one. */
+    strong: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     var open by rememberSaveable(title) { mutableStateOf(false) }
     Column {
         Row(
@@ -309,7 +345,7 @@ fun Expandable(title: String, subtitle: String? = null, leading: (@Composable ()
         ) {
             leading?.invoke()
             Column(Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.bodyLarge)
+                Text(title, style = if (strong) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyLarge)
                 if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Chevron(open)
@@ -375,25 +411,49 @@ fun SwitchRow(title: String, note: String? = null, checked: Boolean, onChange: (
 fun <T> ChoiceRow(title: String, note: String? = null, options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Label(title, note, Modifier.fillMaxWidth())
-        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-            options.forEachIndexed { index, (value, label) ->
-                SegmentedButton(
-                    selected = value == selected,
-                    onClick = { onSelect(value) },
-                    shape = SegmentedButtonDefaults.itemShape(index, options.size),
-                    // Selection is the brand's ember, as in the navigation and on switches.
-                    colors = SegmentedButtonDefaults.colors(
-                        activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                        activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        activeBorderColor = MaterialTheme.colorScheme.outline,
-                        inactiveBorderColor = MaterialTheme.colorScheme.outline,
-                    ),
-                    label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                )
-            }
+        Segments(options, selected, onSelect)
+    }
+}
+
+/** The segmented buttons alone, where what they choose needs no label. */
+@Composable
+fun <T> Segments(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit) {
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        options.forEachIndexed { index, (value, label) ->
+            SegmentedButton(
+                selected = value == selected,
+                onClick = { onSelect(value) },
+                shape = SegmentedButtonDefaults.itemShape(index, options.size),
+                // Selection is the brand's ember, as in the navigation and on switches.
+                colors = SegmentedButtonDefaults.colors(
+                    activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    activeBorderColor = MaterialTheme.colorScheme.outline,
+                    inactiveBorderColor = MaterialTheme.colorScheme.outline,
+                ),
+                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            )
         }
     }
 }
+
+/** A label and a value in one aligned column; ids, which are copied, in the mono. */
+@Composable
+fun Line(label: String, value: String, mono: Boolean = false, valueColor: Color = Color.Unspecified) {
+    Row(horizontalArrangement = Arrangement.spacedBy(Dimens.gap)) {
+        Text(label, Modifier.width(LINE_LABEL), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, Modifier.weight(1f), style = if (mono) Mono else MaterialTheme.typography.bodySmall, color = valueColor)
+    }
+}
+
+private val LINE_LABEL = 112.dp
+
+/** A chosen filter in the brand's ember, as every other selection. */
+@Composable
+fun chipColors() = FilterChipDefaults.filterChipColors(
+    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+)
 
 /** A menu of options, for lists too long for segments. */
 @Composable
@@ -578,16 +638,25 @@ fun PanelColumns(wide: Boolean, padding: PaddingValues, modifier: Modifier = Mod
     }
 }
 
-/** A model id may break after its hyphens, never inside a word ("neuropi" / "lot"). */
-internal fun breakable(id: String) = id.replace("-", "-\u200B")
+/** An id or address may break after its hyphens and slashes, never inside a word ("neuropi" / "lot"). */
+internal fun breakable(id: String) = id.replace("-", "-\u200B").replace("/", "/\u200B")
+
+/**
+ * Whether a keyboard takes room at the bottom. Android also calls it visible when it takes
+ * none: the small toolbar shown beside a real keyboard, or a floating one.
+ */
+@Composable
+fun keyboardUp(): Boolean {
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    return WindowInsets.ime.getBottom(density) > WindowInsets.navigationBars.getBottom(density)
+}
 
 /**
  * Typing in a short window: the keyboard is up and what is left is too short to give rows to
  * anything but the conversation and the field (a phone held sideways). Headers step aside.
  */
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-fun typingInShortWindow(): Boolean = WindowInsets.isImeVisible && shortWindow()
+fun typingInShortWindow(): Boolean = keyboardUp() && shortWindow()
 
 /** A window too short for a tall draft beside the conversation: a phone held sideways. */
 @Composable

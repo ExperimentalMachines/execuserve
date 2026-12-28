@@ -3,9 +3,11 @@ package org.experimentalmachines.execuserve.engine
 /**
  * How much memory a model needs once loaded: not its file size. An ExecuTorch export plans
  * its KV cache for the whole window it was exported with and allocates it at load, before
- * any conversation, in 32-bit floats. Measured on a POCO X8 Pro Max (2026-10-07), Qwen3-0.6B's
- * CPU build took 1.06 GB at a 2k window and 7.55 GB at 32k, from files of the same size; the
- * arithmetic below gives 1.16 and 7.75.
+ * any conversation. Measured on a POCO X8 Pro Max (2026-10-07), Qwen3-0.6B's CPU build took
+ * 1.06 GB at a 2k window and 7.55 GB at 32k, from files of the same size; the arithmetic below
+ * gives 1.16 and 7.75. That cache holds 32-bit floats. The builds named `q8kv` hold 8-bit
+ * values, about a quarter of it: Qwen2.5-0.5B at 32k took 0.93 GB on the emulator
+ * (2026-12-28), where counting floats said 1.5.
  *
  * The cache's shape (attention layers, KV heads, head size) is not in a .pte or in the
  * exporter's config, so it comes from each source model's published config.json, for the
@@ -13,7 +15,12 @@ package org.experimentalmachines.execuserve.engine
  * a guess. MediaTek builds keep their own arithmetic ([NpuMemory]).
  */
 object ModelMemory {
-    /** Attention layers (not all layers: LFM2's convolution layers keep no cache), KV heads, head size. */
+    /**
+     * Attention layers that cache the whole window, KV heads, head size. Not all layers: LFM2's
+     * convolution layers keep no cache, and Gemma 3's and LFM3's sliding-window layers keep a
+     * few hundred tokens whatever the window (Gemma 3 1B at 32k, emulator, 2026-12-28: a float
+     * cache took 0.22 GB more than an 8-bit one, as its 4 full layers do; all 26 would be 1.2).
+     */
     data class Shape(val attentionLayers: Int, val kvHeads: Int, val headDim: Int)
 
     /** From each model's config.json on Hugging Face (Llama 3.2's is gated; its values are Meta's model card). */
@@ -31,6 +38,9 @@ object ModelMemory {
         "smollm2-360m" to Shape(32, 5, 64),
         "llama-3.2-1b" to Shape(16, 8, 64),
         "llama-3.2-3b" to Shape(28, 8, 128),
+        "gemma-3-1b" to Shape(4, 1, 256),
+        "lfm3-1.7b" to Shape(6, 4, 128),
+        "phi-4-mini" to Shape(32, 8, 128),
     )
 
     /**
@@ -64,7 +74,8 @@ object ModelMemory {
 
     /** The shape for a model named [name] (a repository, a source model or an install id), or null. */
     fun shapeFor(name: String): Shape? {
-        val normal = name.substringAfterLast('/').lowercase().replace(KV_TAG, "$1").trimStart { !it.isLetterOrDigit() }
+        // Other publishers write smollm2_135m where we write smollm2-135m.
+        val normal = name.substringAfterLast('/').lowercase().replace('_', '-').replace(KV_TAG, "$1").trimStart { !it.isLetterOrDigit() }
         return SHAPES.entries.filter { normal.startsWith(it.key) }.maxByOrNull { it.key.length }?.value
     }
 
@@ -124,23 +135,28 @@ object ModelMemory {
 
     private const val QNN_BACKEND = "qnn"
 
-    /** How a need compares with what a phone can spare. */
-    enum class Fit { COMFORTABLE, TIGHT, WONT_FIT }
+    /**
+     * How a need compares with what a phone can spare. Only [WONT_FIT] is refused; [RISKY] and
+     * [TIGHT] load, and say what that may cost.
+     */
+    enum class Fit { COMFORTABLE, TIGHT, RISKY, WONT_FIT }
 
     /**
      * Against [totalBytes] of memory, of which Android lets a foreground app use about two
-     * thirds before it starts killing (OpenWeights' measure), and [availableBytes] free now.
+     * thirds before it starts closing others (OpenWeights' measure), and [availableBytes] free
+     * now. More than all of it can never be held.
      */
     fun fit(needBytes: Long, totalBytes: Long, availableBytes: Long): Fit {
         val usable = usableBytes(totalBytes)
         return when {
-            needBytes > usable -> Fit.WONT_FIT
+            needBytes > totalBytes -> Fit.WONT_FIT
+            needBytes > usable -> Fit.RISKY
             needBytes > usable * TIGHT_SHARE || needBytes > availableBytes -> Fit.TIGHT
             else -> Fit.COMFORTABLE
         }
     }
 
-    /** The most a model may take on a phone with [totalBytes]: about two thirds of it. */
+    /** What the models in memory may take together on a phone with [totalBytes]: about two thirds of it. */
     fun usableBytes(totalBytes: Long): Long = (totalBytes * USABLE_SHARE).toLong()
 
     private const val USABLE_SHARE = 0.65

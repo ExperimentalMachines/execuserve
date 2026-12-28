@@ -129,9 +129,37 @@ class MetricsTest {
             assertTrue(record.loadMs >= 0 && record.prefillMs > 0 && record.decodeMs > 0, record.toString())
             assertTrue(record.queueMs + record.loadMs + record.prefillMs <= record.firstTokenMs + 50, record.toString())
             assertEquals("k1", record.clientId)
-            // Text fed ahead of the last runtime call is counted by estimate, and says so.
-            assertTrue(record.estimatedPromptTokens in 1 until record.promptTokens, record.toString())
+            // The prompt was read in pieces, and still every token of it is counted, not estimated.
+            assertEquals(0, record.estimatedPromptTokens, record.toString())
+            assertEquals(runtime.sessions.single().promptEnd, record.promptTokens)
             engine.stop(0)
         }
+    }
+
+    /** A runtime that does not say its position: text fed ahead is an estimate, and says so. */
+    @Test
+    fun withoutTheRuntimesPositionTheCountIsAnEstimateAndSaysSo() = runBlocking {
+        val record = recordOf(FakeRuntime(prefillLength = 64, saysPosition = false), "word ".repeat(100))
+        assertTrue(record.estimatedPromptTokens in 1 until record.promptTokens, record.toString())
+    }
+
+    /** An emoji arrives as one callback and took four tokens: the reply counts all of them. */
+    @Test
+    fun aCharacterSpreadOverSeveralTokensCountsThemAll() = runBlocking {
+        val emoji = "\uD83E\uDD80"
+        val runtime = FakeRuntime(reply = { listOf("Crab ", emoji, "<|im_end|>") }, extraTokens = { if (it == emoji) 3 else 0 })
+        assertEquals(6, recordOf(runtime, "hi").completionTokens)
+        // A token delivered after the budget ended the reply is not part of it.
+        val cut = FakeRuntime(reply = { listOf("one", "two", "three", "<|im_end|>") })
+        assertEquals(2, recordOf(cut, "hi", maxTokens = 2).completionTokens)
+    }
+
+    private suspend fun recordOf(runtime: FakeRuntime, text: String, maxTokens: Int? = null): JobRecord = withTimeout(20_000) {
+        val models = StaticModelSource(listOf(ModelEntry("m", ModelFiles("/m.pte", "/m.json"), "lfm2.5", contextLength = 4096)))
+        val engine = Engine(runtime, models, lane.asCoroutineDispatcher(), scope).also { it.start() }
+        val job = engine.submit(GenerationRequest("m", PromptInput.Chat(listOf(ChatMessage.text(ChatRole.USER, text))), maxTokens = maxTokens))
+        for (ignored in job.stream) Unit
+        job.outcome.await()
+        engine.status.first { it.recent.isNotEmpty() }.recent.single().also { engine.stop(0) }
     }
 }

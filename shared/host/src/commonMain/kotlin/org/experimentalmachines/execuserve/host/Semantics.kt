@@ -71,7 +71,7 @@ enum class Outcome(val mood: Mood) {
                 FailureKind.CLIENT_GONE, FailureKind.SLOW_CLIENT -> CLIENT_LEFT
                 FailureKind.CONTEXT_OVERFLOW -> TOO_LONG
                 FailureKind.QUEUE_TIMEOUT, FailureKind.DEADLINE -> TIMED_OUT
-                FailureKind.OVERHEATED, FailureKind.SHUTTING_DOWN -> REFUSED
+                FailureKind.OVERHEATED, FailureKind.SHUTTING_DOWN, FailureKind.OUT_OF_TIME -> REFUSED
                 FailureKind.MODEL_UNAVAILABLE, FailureKind.RUNTIME, null -> FAILED
             }
         }

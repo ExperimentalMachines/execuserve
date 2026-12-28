@@ -9,8 +9,8 @@ import org.experimentalmachines.execuserve.server.KeyPermissions
 /**
  * The API keys as DataStore holds them: one JSON list, read and written only here.
  *
- * A key's permissions are written in full, none defaulted, so a stored key means what it meant
- * when it was saved. A version of the app from before permissions ignores them, and writing
+ * A key's permissions are written in full, so a stored key means what it meant when it was
+ * saved; only a phone time limit may be missing, and is then no limit. A version of the app from before permissions ignores them, and writing
  * the list from that version drops them: after such a downgrade a key is read as legacy again.
  */
 internal object KeyCodec {
@@ -26,7 +26,7 @@ internal object KeyCodec {
     )
 
     @Serializable
-    private data class StoredPermissions(val chat: Boolean, val loadUnload: Boolean, val models: List<String>?)
+    private data class StoredPermissions(val chat: Boolean, val loadUnload: Boolean, val models: List<String>?, val phoneMinutes: Int? = null)
 
     private val json = Json { ignoreUnknownKeys = true }
     private val list = ListSerializer(StoredKey.serializer())
@@ -37,7 +37,7 @@ internal object KeyCodec {
      */
     fun decode(raw: String?): List<ApiKey> = stored(raw).map { key ->
         val legacy = if (key.browser) KeyPermissions.CHAT else KeyPermissions.FULL
-        ApiKey(key.id, key.name, key.secret, key.permissions?.let { KeyPermissions(it.chat, it.loadUnload, it.models?.toSet()) } ?: legacy)
+        ApiKey(key.id, key.name, key.secret, key.permissions?.let { KeyPermissions(it.chat, it.loadUnload, it.models?.toSet(), it.phoneMinutes) } ?: legacy)
     }
 
     /**
@@ -61,7 +61,7 @@ internal object KeyCodec {
     }
 
     private fun ApiKey.toStored(browser: Boolean) =
-        StoredKey(id, name, secret, browser, StoredPermissions(permissions.chat, permissions.loadUnload, permissions.models?.sorted()))
+        StoredKey(id, name, secret, browser, with(permissions) { StoredPermissions(chat, loadUnload, models?.sorted(), phoneMinutes) })
 
     private fun stored(raw: String?): List<StoredKey> = raw?.let { runCatching { json.decodeFromString(list, it) }.getOrNull() }.orEmpty()
 

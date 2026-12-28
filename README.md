@@ -132,7 +132,7 @@ adb, loads the model, and prints the base URL and the key.
 | `POST /apply-template` | The exact prompt a chat request renders to, without running it (llama.cpp's name) |
 | `GET /metrics` | Prometheus text: `execuserve_` counters, gauges, time to first token and request quantiles |
 | `GET /v1/execuserve/runs` | The caller's own run history as JSON with per-model summaries, or `?format=csv` |
-| `GET /v1/execuserve/status` | The lane, the queue, resident models, threads, the caller's recent requests and what its key may do (`permissions`); another key's running request shows its progress but not who sent it |
+| `GET /v1/execuserve/status` | The lane, the queue, resident models, threads, the caller's recent requests and what its key may do (`permissions`, and `phone_time` when it is limited); another key's running request shows its progress but not who sent it |
 | `POST /v1/execuserve/models/{id}/load` · `/unload` | Explicit residency, for keys allowed to ([below](#what-a-key-may-do)) |
 | `GET /health` | No key needed |
 
@@ -149,6 +149,7 @@ permissions, set in **Settings → API keys → Permissions** and applied from i
 |---|---|---|
 | Chat | Chat Completions, Completions, Responses, Messages, `count_tokens`, `/apply-template` | on |
 | Load and unload models | `POST /v1/execuserve/models/{id}/load` and `/unload`, which act for every app: an unload makes another app's next request wait for a reload and lose its cache, and a load can push out its model | off |
+| Phone time | How many minutes an hour its requests may keep the phone busy: loading, reading and writing. It refills all the time. Past it, `429` with `Retry-After`. A limited key cannot load or unload models by itself, and its reply ends after a minute of writing if someone else waits | no limit |
 | Models | Every model (including ones installed later), or only those ticked. `/v1/models` lists only those; another is refused | every model |
 
 Any key let in may list its models and read status, its own runs and `/metrics`. A refusal is
@@ -164,7 +165,7 @@ sends no key may chat with every model, which no key's limits can stop; the edit
 
 | Parameters | |
 |---|---|
-| Honoured | `max_tokens` / `max_completion_tokens` / `max_output_tokens`, `temperature`, `stop`, function `tools`, `tool_choice` `auto` / `none` |
+| Honoured | `max_tokens` / `max_completion_tokens` / `max_output_tokens`, `temperature` (above 1 counts as 1: the runtime goes no higher), `stop`, function `tools`, `tool_choice` `auto` / `none` |
 | Accepted and ignored | `top_p`, penalties, `seed`, `logit_bias`, `user`, `include`: the runtime's sampler has only a temperature. Each response names what it ignored in `x-execuserve-ignored`; non-function tools (hosted `web_search`, MCP `namespace` groups, custom tools) are dropped and named there too |
 | Refused with a 400 naming the parameter | `n > 1`, `logprobs`, forced tool choice (`required`, a named function, Anthropic's `any` / `tool`), JSON-schema output, images and audio. Each needs the runtime to constrain or expose sampling, which ExecuTorch's LLM runner does not |
 
@@ -224,9 +225,10 @@ The client ships inside the server: no CDN, no separate host, no inference in th
 Keys and chats stay in the tab's memory and are gone on reload. Network mode is plain HTTP,
 so use a trusted LAN or an authenticated tunnel such as Tailscale.
 
-The console's Hosting tab offers **Copy** and **Show QR** for every API URL, browser URL, key
-and model ID. QR codes are generated on the phone; a key's QR needs **Reveal QR code** and hides after
-a minute or when the app is backgrounded. URL QR codes never contain a key.
+The console's Hosting tab copies every address, the key and the model ID, and shows an address
+as a QR code; a key's QR code is beside the key in Settings. QR codes are generated on the
+phone; a key's QR needs **Reveal QR code** and hides after a minute or when the app is
+backgrounded. URL QR codes never contain a key.
 
 ## Several models on one phone
 
@@ -279,7 +281,7 @@ guarded by `android.permission.DUMP`, which the shell holds and ordinary apps ca
 
 - **One compute lane.** ExecuTorch's LLM runner holds one sequence and one KV cache per
   loaded model and cannot batch, and a phone CPU runs one sequence well, so requests queue
-  for a single lane. The queue is bounded (16 waiting, 4 per client by default): a client
+  for a single lane, and clients take turns on it. The queue is bounded (16 waiting, 4 per client by default): a client
   over its share gets `429`, a full server `503`, both with a `Retry-After` the SDKs honour.
   Timeouts, cancellations and disconnects, even while a prompt is still being read, stop the
   runtime within one prompt chunk.
@@ -290,8 +292,8 @@ guarded by `android.permission.DUMP`, which the shell holds and ordinary apps ca
   it. On the POCO, 4 threads decoded at 22 tokens a second against the default's 18, and
   8 threads read prompts at 199 against 184.
 - **Every run is kept:** the figures, never the prompt, the reply or a key, for the last
-  10,000 runs or 30 days. The Activity tab compares models on like-for-like runs and flags a
-  run whose own timings disagree.
+  10,000 runs or 30 days. The Requests tab shows them over a day, a week or a month, by model
+  and by client, and flags a run whose own timings disagree.
 - **In the background.** Under forced deep Doze with the screen off, the emulator served a
   request over its network in 119 ms. On Xiaomi's HyperOS, Autostart decides whether Android
   may restart the server after its process dies; the console names it, and
@@ -307,9 +309,9 @@ ink and ember) and IBM Plex.
 | Tab | What it shows |
 |---|---|
 | Hosting | Whether it is serving, the hosted models with their prefill and decode rates, the request being answered, **Connect** (this phone or your network, addresses, key, model IDs, Copy and QR), **Chat** on each hosted model, and anything that would stop it in the background |
-| Library | Installed models with their lab's picture and source, downloads, and the catalog |
+| Library | Installed models grouped by model, with a search, the memory each build needs, downloads, and the catalog |
 | Chat | A conversation with any installed model over the same local API your clients use: thinking on or off, prefill and decode rates per reply, Copy, and **Report this reply** |
-| Activity | Every request across restarts, its phases and device state, a like-for-like comparison of models, the benchmark, CSV export |
+| Requests | Requests, time to first token, writing speed and reused prompt over a day, a week or a month, phone time by client, and every request with where its time and tokens went; CSV export |
 | Settings | Connection, keys, hosting capacity, model defaults, CPU threads, background behaviour, limits |
 
 Light, dark or system theme; every colour pair passes WCAG AA and APCA
@@ -351,7 +353,9 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
   default build leave the MediaTek runtime out. Its buffer allocator is MediaTek's own binary,
   linked for 4 KB memory pages, and Play refuses an app that a 16 KB-page phone cannot load.
   On a Dimensity phone the Play app runs CPU and GPU builds.
-- Memory for the models you keep resident: each costs about its file size plus its window.
+- Memory for the models you keep resident: each costs about its file size plus its window. The
+  app warns when a model may be too large and still tries it, unless it needs more than all of the
+  phone's memory.
   The LFM2.5 exports are 761 MB (1.2B) and 1.7 GB (2.6B) at a 4k window.
 
 ## Build and verify

@@ -98,7 +98,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.launch
 import org.experimentalmachines.execuserve.app.R
-import org.experimentalmachines.execuserve.app.text.Format
+import org.experimentalmachines.execuserve.catalog.BuildName
 import org.experimentalmachines.execuserve.catalog.HfCatalog
 import org.experimentalmachines.execuserve.engine.EngineStatus
 import org.experimentalmachines.execuserve.engine.LaneState
@@ -106,7 +106,6 @@ import org.experimentalmachines.execuserve.engine.ModelEntry
 import org.experimentalmachines.execuserve.engine.ResidentInfo
 import org.experimentalmachines.execuserve.host.CONSOLE_KEY
 import org.experimentalmachines.execuserve.host.ConsoleChat
-import org.experimentalmachines.execuserve.host.ModelNames
 import org.experimentalmachines.execuserve.host.ServeHost
 
 /**
@@ -164,7 +163,7 @@ fun ChatScreen(model: MainViewModel, padding: PaddingValues, openModels: () -> U
                 // Sideways with the keyboard up there is room for the conversation and the field only.
                 if (!typingInShortWindow()) ChatTopBar(entry, installed, status, chat, onPick = { picking = true }, onNewChat = model::newChat)
                 LoadFailure(status?.broken?.get(entry.id)) { model.retry(entry.id) }
-                Transcript(chat, ModelNames.shown(entry, installed), model, Modifier.weight(1f)) { model.sendChat(it, target) }
+                Transcript(chat, BuildName.of(entry.id).model, model, Modifier.weight(1f)) { model.sendChat(it, target) }
                 Composer(
                     running = chat.running,
                     loading = status?.lane == LaneState.LOADING && status?.loading == entry.id,
@@ -182,6 +181,7 @@ fun ChatScreen(model: MainViewModel, padding: PaddingValues, openModels: () -> U
                         active = entry,
                         resident = status?.resident.orEmpty(),
                         limit = settings?.memoryLimit ?: 1,
+                        model = model,
                         onSelect = {
                             picking = false
                             model.chooseChatModel(it.id)
@@ -235,11 +235,8 @@ private fun ChatTopBar(entry: ModelEntry, installed: List<ModelEntry>, status: E
             else -> R.string.chat_loads_on_send
         },
     )
-    val identity = listOfNotNull(
-        shortProcessor(entry.backend),
-        entry.contextLength?.let { stringResource(R.string.host_model_context, Format.window(it)) },
-        state,
-    ).joinToString(" · ")
+    val names = remember(installed) { BuildName.of(installed.map { it.id }) }
+    val identity = listOf(buildWords(entry, names), state).filter { it.isNotEmpty() }.joinToString(" · ")
     TopAppBar(
         title = {
             Column(
@@ -252,7 +249,7 @@ private fun ChatTopBar(entry: ModelEntry, installed: List<ModelEntry>, status: E
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        ModelNames.shown(entry, installed),
+                        names.getValue(entry.id).model,
                         Modifier.weight(1f, fill = false),
                         style = MaterialTheme.typography.titleMedium,
                         maxLines = 1,
@@ -303,7 +300,8 @@ private fun LoadFailure(failure: String?, onRetry: () -> Unit) {
 
 /**
  * Which model answers, and changing it (OpenWeights' ModelPickerSheet): the models that can
- * chat, each with what it runs on and what choosing it does to memory, then the library.
+ * chat, each with what sets its build apart, whether it is in memory, and its lab's picture;
+ * then the library. What loading another one unloads is said once, above them.
  * The list is a plain scrolling column capped by the screen, not a lazy list in a weight: the
  * sheet's height fed the list's and the list's the sheet's, and the open sheet rose and fell.
  */
@@ -314,22 +312,34 @@ private fun ModelPickerSheet(
     active: ModelEntry,
     resident: List<ResidentInfo>,
     limit: Int,
+    model: MainViewModel,
     onSelect: (ModelEntry) -> Unit,
     onManage: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val listMax = with(LocalDensity.current) { (LocalWindowInfo.current.containerSize.height * LIST_SHARE).toDp() }
+    val names = remember(installed) { BuildName.of(installed.map { it.id }) }
+    val budget = memoryBudget()
+    // Which one goes is the same whichever is chosen: the one used least recently.
+    val unloaded = options.firstNotNullOfOrNull { evictedBy(it, resident, installed, limit, budget) }
     ActionsSheet(onDismiss) {
+        if (unloaded != null) {
+            Text(
+                stringResource(R.string.host_evicts, inlineName(unloaded.id, installed)),
+                Modifier.padding(start = 20.dp, end = 20.dp, bottom = 8.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         Column(Modifier.heightIn(max = listMax).verticalScroll(rememberScrollState())) {
-            options.forEach { option ->
+            // In memory first: those answer at once.
+            options.byModelAndWindow().sortedByDescending { option -> resident.any { it.id == option.id } }.forEach { option ->
                 PickerRow(
-                    name = ModelNames.shown(option, installed),
-                    detail = listOfNotNull(
-                        shortProcessor(option.backend),
-                        option.contextLength?.let { stringResource(R.string.host_model_context, Format.window(it)) },
-                        switchConsequence(option, resident, limit, installed),
-                    ).joinToString(" · "),
+                    name = names.getValue(option.id).model,
+                    detail = buildWords(option, names),
+                    loaded = resident.any { it.id == option.id },
                     active = option.id == active.id,
+                    logo = { LabMark(model, option.lab, 32.dp) },
                     onClick = { onSelect(option) },
                 )
             }
@@ -359,9 +369,9 @@ private fun ModelPickerSheet(
     }
 }
 
-/** One model: a tick when it is the one answering, its name, and a line on what it is. */
+/** One model: a tick when it is the one answering, its name, what sets its build apart, and its lab's picture. */
 @Composable
-private fun PickerRow(name: String, detail: String, active: Boolean, onClick: () -> Unit) {
+private fun PickerRow(name: String, detail: String, loaded: Boolean, active: Boolean, logo: @Composable () -> Unit, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -374,26 +384,22 @@ private fun PickerRow(name: String, detail: String, active: Boolean, onClick: ()
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(name, style = MaterialTheme.typography.titleSmall)
-            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (loaded) {
+                val tone = LocalTones.current.good.color
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Dot(tone, 8.dp)
+                    Text(stringResource(R.string.host_in_memory), style = MaterialTheme.typography.labelMedium, color = tone)
+                }
+            }
         }
+        logo()
     }
-}
-
-/**
- * What choosing [option] does to memory, as things stand now (another client can change it
- * before the load): already in memory, loads, or loads and unloads the least recently used.
- */
-@Composable
-private fun switchConsequence(option: ModelEntry, resident: List<ResidentInfo>, limit: Int, installed: List<ModelEntry>): String {
-    if (resident.any { it.id == option.id }) return stringResource(R.string.chat_in_memory)
-    val evicted = evictedBy(option, resident, installed, limit, memoryBudget()) ?: return stringResource(R.string.chat_switch_loads)
-    val name = installed.firstOrNull { it.id == evicted.id }?.let { ModelNames.shown(it, installed) } ?: evicted.id
-    return stringResource(R.string.chat_switch_unloads, name)
 }
 
 /** CPU, GPU or which NPU: short enough to sit under a model's name. */
 @Composable
-private fun shortProcessor(backend: String?): String = stringResource(
+internal fun shortProcessor(backend: String?): String = stringResource(
     when (backend) {
         HfCatalog.VULKAN -> R.string.processor_short_gpu
         HfCatalog.QNN -> R.string.processor_short_qualcomm
@@ -431,6 +437,7 @@ private fun Transcript(chat: ChatState, modelName: String, model: MainViewModel,
                     AssistantTurn(
                         message,
                         phase = if (message.running) replyPhase(status, message) else null,
+                        loadError = status?.broken?.get(message.model),
                         speaking = speaking == message.id,
                         onReadAloud = { if (speaking == message.id) model.reader.stop() else model.reader.speak(message.id, message.content) },
                     )

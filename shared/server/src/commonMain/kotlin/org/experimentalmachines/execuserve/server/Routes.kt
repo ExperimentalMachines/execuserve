@@ -109,6 +109,7 @@ fun Application.execuServe(ctx: ServerContext) {
             allowHeaders { it.startsWith("x-stainless-", ignoreCase = true) }
             exposeHeader("x-execuserve-ignored")
             exposeHeader(HttpHeaders.RetryAfter)
+            exposeHeader(SHOULD_RETRY)
             allowMethod(HttpMethod.Get)
             allowMethod(HttpMethod.Post)
         }
@@ -183,7 +184,7 @@ private fun Route.apiRoutes(ctx: ServerContext) {
         call.handle {
             val caller = client(ctx)
             // A key sees its own recent requests, not what other clients asked.
-            respondJson(statusBody(ctx, caller.id))
+            respondJson(statusBody(ctx, caller))
         }
     }
     post("/v1/execuserve/models/{id}/load") {
@@ -196,7 +197,7 @@ private fun Route.apiRoutes(ctx: ServerContext) {
             } catch (failure: RuntimeFailure) {
                 throw ApiError(HttpStatus.INTERNAL_SERVER_ERROR, "server_error", failure.message ?: "The model could not be loaded.", "model_load_failed")
             }
-            respondJson(statusBody(ctx, caller.id))
+            respondJson(statusBody(ctx, caller))
         }
     }
     post("/v1/execuserve/models/{id}/unload") {
@@ -204,7 +205,7 @@ private fun Route.apiRoutes(ctx: ServerContext) {
             val caller = client(ctx)
             requireLoadUnload()
             ctx.engine.unload(resolveModel(ctx, routeParameters["id"].orEmpty(), fromBody = false).id)
-            respondJson(statusBody(ctx, caller.id))
+            respondJson(statusBody(ctx, caller))
         }
     }
 }
@@ -216,6 +217,7 @@ private fun Route.apiRoutes(ctx: ServerContext) {
 private suspend fun ApplicationCall.chat(ctx: ServerContext) {
     val client = client(ctx)
     requireChat()
+    ctx.engine.requireTime(client)
     val tree = readObject(ctx.settings.maxBodyBytes)
     // The legacy function-calling fields would decode to nothing and the reply would ignore
     // them: refused, with the field that replaced them.
@@ -270,6 +272,7 @@ private suspend fun ApplicationCall.applyTemplate(ctx: ServerContext) {
 private suspend fun ApplicationCall.completion(ctx: ServerContext) {
     val client = client(ctx)
     requireChat()
+    ctx.engine.requireTime(client)
     val tree = readObject(ctx.settings.maxBodyBytes)
     val request = decode<CompletionRequest>(tree)
     val generation = Translate.completion(request, client)
@@ -526,8 +529,11 @@ internal fun ApplicationCall.client(ctx: ServerContext): ClientId {
 
 private fun ApplicationCall.admit(key: ApiKey): ClientId {
     grant(key.permissions)
-    return ClientId("key:${key.id}", key.name)
+    return key.client
 }
+
+/** Read by OpenAI's and Anthropic's SDKs ahead of their own retry rules. */
+private const val SHOULD_RETRY = "x-should-retry"
 
 /** Anthropic's header for the API key. */
 internal const val API_KEY_HEADER = "x-api-key"
@@ -567,8 +573,14 @@ internal fun ApplicationCall.markIgnored(tree: JsonObject, more: List<String> = 
 internal suspend fun ApplicationCall.respondJson(json: JsonElement, status: HttpStatusCode = HttpStatusCode.OK) =
     respondText(json.toString(), ContentType.Application.Json, status)
 
-private suspend fun ApplicationCall.respondError(error: ApiError) {
+/** When to come back, and whether an SDK should do so by itself. */
+internal fun ApplicationCall.retryHeaders(error: ApiError) {
     error.retryAfterSeconds?.let { response.header(HttpHeaders.RetryAfter, it.toString()) }
+    if (!error.shouldRetry) response.header(SHOULD_RETRY, "false")
+}
+
+private suspend fun ApplicationCall.respondError(error: ApiError) {
+    retryHeaders(error)
     // An Anthropic client reads Anthropic's shape, wherever the error comes from.
     val body = if (speaksAnthropic()) MessageObjects.error(error) else error.toJson()
     respondJson(body, HttpStatusCode.fromValue(error.status))

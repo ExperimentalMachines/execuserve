@@ -1,6 +1,5 @@
 package org.experimentalmachines.execuserve.server
 
-import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.response.header
@@ -33,6 +32,7 @@ import org.experimentalmachines.execuserve.engine.GenerationResult
 import org.experimentalmachines.execuserve.engine.JobEvent
 import org.experimentalmachines.execuserve.engine.PromptInput
 import org.experimentalmachines.execuserve.engine.Refusal
+import org.experimentalmachines.execuserve.engine.estimatePromptTokens
 import org.experimentalmachines.execuserve.prompt.ChatMessage
 import org.experimentalmachines.execuserve.prompt.ChatRole
 import org.experimentalmachines.execuserve.prompt.HistoryText
@@ -95,6 +95,7 @@ private suspend fun ApplicationCall.anthropic(block: suspend ApplicationCall.() 
 private suspend fun ApplicationCall.answerMessages(ctx: ServerContext) {
     val client = anthropicClient(ctx)
     requireChat()
+    ctx.engine.requireTime(client)
     val tree = readObject(ctx.settings.maxBodyBytes)
     val request = decode<MessagesRequest>(tree)
     val entry = resolveModel(ctx, request.model)
@@ -141,7 +142,7 @@ private fun unauthorized() = ApiError(
 )
 
 private suspend fun ApplicationCall.respondAnthropicError(error: ApiError) {
-    error.retryAfterSeconds?.let { response.header(HttpHeaders.RetryAfter, it.toString()) }
+    retryHeaders(error)
     respondJson(MessageObjects.error(error), HttpStatusCode.fromValue(error.status))
 }
 

@@ -7,6 +7,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import org.experimentalmachines.execuserve.host.ThemeMode
@@ -40,9 +41,9 @@ class TransferUiTest {
                     CopyRow("es-test-secret", shown = "es-…ret", qr = true, sensitive = true)
                 }
             }
-            compose.onNodeWithText("Copy").performClick()
+            compose.onNodeWithContentDescription("Copy", substring = true).performClick()
             compose.waitForIdle()
-            compose.onNodeWithText("Copied").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Copied", substring = true).assertDoesNotExist()
             compose.onNodeWithText("Reveal QR code").performClick()
             compose.waitForIdle()
             val dialog = ShadowDialog.getLatestDialog()
@@ -72,11 +73,11 @@ class TransferUiTest {
                     CopyRow("es-test-secret", shown = "es-…ret", qr = true, sensitive = true)
                 }
             }
-            compose.onNodeWithText("Copy").performClick()
+            compose.onNodeWithContentDescription("Copy", substring = true).performClick()
             compose.waitForIdle()
             assertEquals("es-test-secret", activity.get().getSystemService(ClipboardManager::class.java).primaryClip!!.getItemAt(0).text)
-            compose.onNodeWithText("Copied").assertExists()
-            compose.onNodeWithText("Show QR").performClick()
+            compose.onNodeWithContentDescription("Copied", substring = true).assertExists()
+            compose.onNodeWithContentDescription("Show QR", substring = true).performClick()
             compose.waitForIdle()
             compose.onNodeWithText("Reveal QR code").performClick()
             compose.waitForIdle()

@@ -496,6 +496,18 @@ class EngineTest {
     }
 
     @Test
+    fun aDamagedFileDoesNotUnloadTheModelInMemory() = test {
+        val runtime = FakeRuntime()
+        runtime.damaged["/models/b.pte"] = "The model file is damaged or incomplete."
+        val engine = engine(runtime, listOf(model("a"), model("b")))
+        engine.submit(chat(user("1"), model = "a")).collect()
+        val run = engine.submit(chat(user("2"), model = "b")).collect()
+        assertEquals("The model file is damaged or incomplete.", run.failure.message)
+        assertTrue("b" in engine.status.value.broken)
+        assertEquals(listOf("a"), engine.status.value.resident.map { it.id })
+    }
+
+    @Test
     fun anOverflowBeforeAnyTokenIsAContextError() = test {
         val runtime = FakeRuntime(window = 60)
         val engine = engine(runtime, models = listOf(model("lfm", window = 60)))

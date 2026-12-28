@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -21,27 +22,34 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.experimentalmachines.execuserve.app.R
 import org.experimentalmachines.execuserve.app.models.CatalogRepo
 import org.experimentalmachines.execuserve.app.models.DownloadState
 import org.experimentalmachines.execuserve.app.text.Format
+import org.experimentalmachines.execuserve.catalog.BuildName
 import org.experimentalmachines.execuserve.catalog.CatalogVariant
 import org.experimentalmachines.execuserve.catalog.HfCatalog
 import org.experimentalmachines.execuserve.catalog.Labs
 import org.experimentalmachines.execuserve.catalog.Recommended
 import org.experimentalmachines.execuserve.catalog.runtimeMismatch
+import org.experimentalmachines.execuserve.catalog.weightBits
 import org.experimentalmachines.execuserve.engine.EngineStatus
 import org.experimentalmachines.execuserve.engine.ModelEntry
+import org.experimentalmachines.execuserve.engine.ModelMemory
 import org.experimentalmachines.execuserve.executorch.ExecuTorchRuntime
 import org.experimentalmachines.execuserve.host.ConsoleChat
-import org.experimentalmachines.execuserve.host.ModelNames
 
 @Composable
 fun ModelsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean, openHosting: () -> Unit) {
@@ -54,6 +62,9 @@ fun ModelsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean, op
     val gpu by model.gpuUsable.collectAsState()
     val npu by model.npuUsable.collectAsState()
     var deleting by remember { mutableStateOf<ModelEntry?>(null) }
+    var search by rememberSaveable(stateSaver = Search.Saver) { mutableStateOf(Search()) }
+    val names = remember(installed) { BuildName.of(installed.map { it.id }) }
+    val phone = LocalContext.current.let { context -> remember { phoneMemory(context) } }
 
     // The catalog is what this screen is for until something is installed: it loads on its own.
     LaunchedEffect(Unit) { if (catalog == CatalogState.Idle) model.loadCatalog() }
@@ -64,8 +75,25 @@ fun ModelsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean, op
 
     val active = downloads.values.filter { it.active || it.phase == DownloadState.Phase.FAILED }
 
+    val runnable = remember(catalog, gpu, npu) {
+        // Collected, so a GPU refusal recorded since the catalog loaded takes this
+        // phone's GPU builds off the screen without a reload (codex QA).
+        (catalog as? CatalogState.Loaded)?.repos.orEmpty()
+            .map { repo -> repo.copy(variants = repo.variants.filter { model.runnableHere(it, gpu, npu) }) }
+            .filter { it.variants.isNotEmpty() }
+    }
+    // Only the processors something here runs on, and only once there is a choice between them.
+    val processors = remember(runnable, installed) {
+        (runnable.flatMap { it.variants }.map { it.backend } + installed.map { it.backend ?: HfCatalog.BACKEND }).distinct().sorted()
+    }
+    val listed = installed.filter {
+        search.takes(memoryNeed(it), it.backend, phone, names.getValue(it.id).model, buildWords(it, names), it.lab?.let(Labs::displayName), it.id)
+    }
+    val offered = runnable.mapNotNull { search.within(it, phone) }
+
     // What is on the device, then what could be: the catalog beside it when there is room.
     val main: LazyListScope.() -> Unit = {
+        item(key = "search") { SearchPanel(search, processors) { search = it } }
         item(key = "installed") {
             Panel(
                 stringResource(R.string.models_on_phone),
@@ -77,27 +105,7 @@ fun ModelsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean, op
                     )
                 },
             ) {
-                if (installed.isEmpty()) {
-                    Text(stringResource(R.string.models_none), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                } else {
-                    Text(
-                        stringResource(R.string.models_memory_on_hosting),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                installed.forEach { entry ->
-                    key(entry.id) {
-                        InstalledRow(
-                            entry = entry,
-                            name = ModelNames.shown(entry, installed),
-                            status = status,
-                            onDelete = { deleting = entry },
-                            onHosting = openHosting,
-                            model = model,
-                        )
-                    }
-                }
+                InstalledList(listed, installed, names, search.on, status, { deleting = it }, openHosting, model)
             }
         }
         if (problems.isNotEmpty()) {
@@ -123,10 +131,7 @@ fun ModelsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean, op
         item(key = "computer") {
             Panel {
                 Expandable(stringResource(R.string.models_computer), stringResource(R.string.models_computer_note)) {
-                    Text(stringResource(R.string.models_computer_cli), style = MaterialTheme.typography.bodySmall)
-                    CopyRow("tools/execuserve --model path/to/Model.pte")
-                    Text(stringResource(R.string.models_computer_push), style = MaterialTheme.typography.bodySmall)
-                    CopyRow(model.modelsFolder)
+                    CopyRow("tools/execuserve --model path/to/Model.pte", label = stringResource(R.string.models_computer_cli))
                 }
             }
         }
@@ -150,7 +155,7 @@ fun ModelsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean, op
                     OutlineButton(stringResource(R.string.action_retry), onClick = { model.loadCatalog() })
                 }
             }
-            is CatalogState.Loaded -> loadedCatalog(model, state, CatalogContext(installed, downloads, gpu, npu))
+            is CatalogState.Loaded -> loadedCatalog(model, runnable, offered, search.on, installed, downloads)
         }
     }
     PanelColumns(wide, padding, main = main, side = side)
@@ -159,7 +164,7 @@ fun ModelsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean, op
         val freed = remember(entry) { model.bytesFreedBy(entry) }
         AlertDialog(
             onDismissRequest = { deleting = null },
-            title = { Text(stringResource(R.string.delete_title, ModelNames.shown(entry, installed))) },
+            title = { Text(stringResource(R.string.delete_title, inlineName(entry.id, installed))) },
             text = { Text(stringResource(R.string.delete_body, Format.bytes(freed))) },
             confirmButton = {
                 Action(stringResource(R.string.action_delete), onClick = {
@@ -172,50 +177,149 @@ fun ModelsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean, op
     }
 }
 
+/** What narrows the library: words, builds this phone holds with room to spare, and a processor. */
+private data class Search(val query: String = "", val fits: Boolean = false, val backend: String? = null) {
+    val on: Boolean get() = query.isNotBlank() || fits || backend != null
+
+    fun takes(need: Long?, backend: String?, phone: PhoneMemory?, vararg words: String?): Boolean {
+        val runsOn = backend ?: HfCatalog.BACKEND
+        // A build with no figure is not promised to fit; a Qualcomm NPU build keeps its cache in the NPU's own memory.
+        val fitsHere = runsOn == HfCatalog.QNN || need != null && phone != null && need <= ModelMemory.usableBytes(phone.totalBytes)
+        return (this.backend == null || this.backend == runsOn) && (!fits || fitsHere) && found(query, *words)
+    }
+
+    /** The variants of [repo] this takes, or null for none. */
+    @Composable
+    fun within(repo: CatalogRepo, phone: PhoneMemory?): CatalogRepo? = repo.copy(
+        variants = repo.variants.filter {
+            takes(memoryNeed(it), it.backend, phone, repo.repo, buildWords(it), it.lab?.let(Labs::displayName), it.installId)
+        },
+    ).takeIf { it.variants.isNotEmpty() }
+
+    companion object {
+        val Saver = listSaver<Search, Any?>({ listOf(it.query, it.fits, it.backend) }, { Search(it[0] as String, it[1] as Boolean, it[2] as String?) })
+    }
+}
+
+/** The installed models a search left, a model's several builds under one line until opened. */
+@Composable
+private fun InstalledList(
+    listed: List<ModelEntry>,
+    installed: List<ModelEntry>,
+    names: Map<String, BuildName>,
+    searching: Boolean,
+    status: EngineStatus?,
+    onDelete: (ModelEntry) -> Unit,
+    openHosting: () -> Unit,
+    model: MainViewModel,
+) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    when {
+        installed.isEmpty() -> Text(stringResource(R.string.models_none), style = MaterialTheme.typography.bodyMedium, color = muted)
+        listed.isEmpty() -> Text(stringResource(R.string.search_none), style = MaterialTheme.typography.bodyMedium, color = muted)
+        else -> Text(stringResource(R.string.models_memory_on_hosting), style = MaterialTheme.typography.bodySmall, color = muted)
+    }
+    listed.byModelAndWindow().groupBy { names.getValue(it.id).model }.forEach { (name, builds) ->
+        key(name) {
+            // What a search found is in the open.
+            if (builds.size > 1 && !searching) {
+                Divider()
+                Expandable(name, groupWords(builds, status), leading = { LabMark(model, builds.first().lab, 32.dp) }, strong = true) {
+                    builds.forEach { InstalledRow(it, buildWords(it, names), false, status, { onDelete(it) }, openHosting, model) }
+                }
+            } else {
+                builds.forEach { InstalledRow(it, name, true, status, { onDelete(it) }, openHosting, model, buildWords(it, names)) }
+            }
+        }
+    }
+}
+
+/** One search over what is installed and what the catalog offers. */
+@Composable
+private fun SearchPanel(search: Search, processors: List<String>, onSearch: (Search) -> Unit) {
+    Column {
+        SearchField(search.query, { onSearch(search.copy(query = it)) })
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(Dimens.row)) {
+            FilterChip(search.fits, { onSearch(search.copy(fits = !search.fits)) }, { Text(stringResource(R.string.search_fits)) }, colors = chipColors())
+            if (processors.size > 1) {
+                processors.forEach { backend ->
+                    val on = search.backend == backend
+                    FilterChip(on, { onSearch(search.copy(backend = if (on) null else backend)) }, { Text(shortProcessor(backend)) }, colors = chipColors())
+                }
+            }
+        }
+    }
+}
+
+/** "8 builds · 7.0 GB · 1 in memory". */
+@Composable
+private fun groupWords(builds: List<ModelEntry>, status: EngineStatus?): String {
+    val loaded = builds.count { entry -> status?.resident?.any { it.id == entry.id } == true }
+    return listOfNotNull(
+        pluralStringResource(R.plurals.builds, builds.size, builds.size),
+        stringResource(R.string.host_model_disk, Format.bytes(builds.sumOf { it.sizeBytes })),
+        if (loaded > 0) stringResource(R.string.models_group_loaded, loaded) else null,
+    ).joinToString(" · ")
+}
+
 /**
- * One installed model: what it is, where it came from, and deleting it. Its memory (loading,
- * unloading, loading when hosting starts) is managed on Hosting, in one place.
+ * One installed build: what it is, where it came from, and deleting it. Its memory (loading,
+ * unloading, loading when hosting starts) is managed on Hosting, in one place. [alone], it is
+ * headed by its model's name and picture; under its model's own line, by what sets it apart.
  */
 @Composable
-private fun InstalledRow(entry: ModelEntry, name: String, status: EngineStatus?, onDelete: () -> Unit, onHosting: () -> Unit, model: MainViewModel) {
+private fun InstalledRow(
+    entry: ModelEntry,
+    title: String,
+    alone: Boolean,
+    status: EngineStatus?,
+    onDelete: () -> Unit,
+    onHosting: () -> Unit,
+    model: MainViewModel,
+    build: String? = null,
+) = key(entry.id) {
     val tones = LocalTones.current
     val loaded = status?.resident?.any { it.id == entry.id } == true
     val broken = status?.broken?.get(entry.id)
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    var details by rememberSaveable { mutableStateOf(false) }
     Column {
         Divider()
         Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Dimens.row)) {
-                LabMark(model, entry.lab, 32.dp)
-                Text(breakable(name), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                if (alone) LabMark(model, entry.lab, 32.dp)
+                Text(breakable(title.ifEmpty { entry.id }), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
                 // A state is a light and a word, as everywhere else.
                 if (loaded) {
                     Dot(tones.good.color, 8.dp)
                     Text(stringResource(R.string.host_in_memory), style = MaterialTheme.typography.labelLarge, color = tones.good.color)
                 }
             }
-            Text(modelFacts(entry), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                listOfNotNull(build?.takeIf { it.isNotEmpty() }, stringResource(R.string.host_model_disk, Format.bytes(entry.sizeBytes))).joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall,
+                color = muted,
+            )
             MemoryNeed(memoryNeed(entry), qualcomm = entry.backend == HfCatalog.QNN)
-            Expandable(stringResource(R.string.host_model_details)) {
-                // Only what the row above does not say: its window, size and memory are there already.
-                Text(entry.id, style = Mono, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                // The template is named only when there is none: that is a limit a client meets.
-                if (!ConsoleChat.canChat(entry)) {
-                    Fact(stringResource(R.string.fact_template), stringResource(R.string.model_raw), valueColor = tones.attention.color)
-                }
-                Text(
-                    entry.source?.let { stringResource(R.string.model_from, it) } ?: stringResource(R.string.model_from_computer),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
             if (broken != null) {
                 Text(stringResource(R.string.model_did_not_load, broken), color = tones.failed.color, style = MaterialTheme.typography.bodySmall)
             }
+            // The template is named only when there is none: that is a limit a client meets.
+            if (!ConsoleChat.canChat(entry)) Text(stringResource(R.string.model_raw), style = MaterialTheme.typography.bodySmall, color = tones.attention.color)
             // Pulled left by a text button's own padding, so the labels line up with the text above.
             // Wraps rather than squeezes at large text on a narrow phone.
             FlowRow(Modifier.offset(x = -ACTION_INSET)) {
                 Action(stringResource(if (broken != null) R.string.models_resolve_on_hosting else R.string.models_use_on_hosting), onClick = onHosting)
+                Action(stringResource(if (details) R.string.host_hide_details else R.string.host_details), onClick = { details = !details })
                 Action(stringResource(R.string.action_delete), onClick = onDelete, destructive = true)
+            }
+            if (details) {
+                // Only what the row above does not say, the id first: it is what an app sends.
+                CopyRow(entry.id, label = stringResource(R.string.host_model_id))
+                Line(stringResource(R.string.model_source), entry.source ?: stringResource(R.string.model_from_computer))
+                Line(stringResource(R.string.model_processor), processorLabel(entry.backend ?: BuildName.of(entry.id).backend))
+                entry.quantization?.let { Line(stringResource(R.string.model_weights), it) }
+                if (entry.installedAtMs > 0) Line(stringResource(R.string.model_installed_on), Format.dateTime(entry.installedAtMs))
             }
         }
     }
@@ -251,19 +355,19 @@ private fun DownloadRow(download: DownloadState, onCancel: () -> Unit) {
     }
 }
 
-/** What the catalog rows read besides the catalog itself. */
-private class CatalogContext(val installed: List<ModelEntry>, val downloads: Map<String, DownloadState>, val gpu: Boolean, val npu: Boolean)
-
-/** The loaded catalog: the builds to start with, then every repository this phone can run. */
-private fun LazyListScope.loadedCatalog(model: MainViewModel, state: CatalogState.Loaded, c: CatalogContext) {
-    // Collected, so a GPU refusal recorded since the catalog loaded takes this
-    // phone's GPU builds off the screen without a reload (codex QA).
-    val runnable = state.repos.map { repo -> repo.copy(variants = repo.variants.filter { model.runnableHere(it, c.gpu, c.npu) }) }
-        .filter { it.variants.isNotEmpty() }
+/** The loaded catalog: the builds to start with, then every repository [offered] that this phone can run. */
+private fun LazyListScope.loadedCatalog(
+    model: MainViewModel,
+    runnable: List<CatalogRepo>,
+    offered: List<CatalogRepo>,
+    searching: Boolean,
+    installed: List<ModelEntry>,
+    downloads: Map<String, DownloadState>,
+) {
     val picks = Recommended.from(runnable.flatMap { it.variants })
-    // Until every pick is installed: then the list has done its job.
-    if (picks.any { (_, variant) -> c.installed.none { it.id == variant.installId } }) {
-        item(key = "recommended") { RecommendedPanel(model, picks, c.installed, c.downloads) }
+    // Until every pick is installed: then the list has done its job. A search is for something else.
+    if (!searching && picks.any { (_, variant) -> installed.none { it.id == variant.installId } }) {
+        item(key = "recommended") { RecommendedPanel(model, picks, installed, downloads) }
     }
     item(key = "catalog-title") {
         Column(Modifier.padding(top = Dimens.row, start = 4.dp, end = 4.dp)) {
@@ -275,8 +379,13 @@ private fun LazyListScope.loadedCatalog(model: MainViewModel, state: CatalogStat
             )
         }
     }
-    items(runnable, key = { "r-" + it.repo }) { repo ->
-        RepoPanel(model, repo, c.installed, c.downloads, model::download)
+    if (offered.isEmpty()) {
+        item(key = "catalog-none") {
+            Text(stringResource(R.string.search_none), Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+    items(offered, key = { "r-" + it.repo }) { repo ->
+        RepoPanel(model, repo, installed, downloads, model::download)
     }
 }
 
@@ -300,7 +409,7 @@ private fun RecommendedPanel(
                     Text(stringResource(reasonWords(pick.reason)), style = MaterialTheme.typography.bodySmall, color = muted)
                 }
             }
-            VariantRow(variant, installed.any { it.id == variant.installId }, downloads[variant.installId], model::download)
+            VariantRow(buildWords(variant), variant, installed.any { it.id == variant.installId }, downloads[variant.installId], model::download)
         }
     }
 }
@@ -332,33 +441,29 @@ private fun RepoPanel(
         if (have > 0) pluralStringResource(R.plurals.models_installed, have, have) else null,
     ).joinToString(", ")
     Panel {
-        Expandable(name, line, leading = { LabMark(model, lab) }) {
-            repo.variants.forEachIndexed { index, variant ->
-                if (index > 0) Divider()
-                VariantRow(variant, installed.any { it.id == variant.installId }, downloads[variant.installId], onGet)
+        Expandable(name, line, leading = { LabMark(model, lab, 32.dp) }, strong = true) {
+            // What a set of builds shares is its heading, so a row says only what sets it apart.
+            // The CPU's come first: they run on every phone.
+            repo.variants.sortedBy { it.backend != HfCatalog.BACKEND }.groupBy { kindWords(it) }.forEach { (kind, variants) ->
+                Text(kind, Modifier.padding(top = Dimens.row).semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+                variants.forEachIndexed { index, variant ->
+                    if (index > 0) Divider()
+                    val window = variant.context?.let { stringResource(R.string.host_model_context, Format.window(it)) }
+                    VariantRow(window ?: variant.installId, variant, installed.any { it.id == variant.installId }, downloads[variant.installId], onGet)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun VariantRow(variant: CatalogVariant, installed: Boolean, download: DownloadState?, onGet: (CatalogVariant) -> Unit) {
+private fun VariantRow(title: String, variant: CatalogVariant, installed: Boolean, download: DownloadState?, onGet: (CatalogVariant) -> Unit) {
     val tones = LocalTones.current
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Dimens.row)) {
         Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(
-                listOfNotNull(
-                    variant.context?.let {
-                        stringResource(R.string.fig_window, Format.window(it))
-                    },
-                    stringResource(R.string.catalog_download_size, Format.bytes(variant.installBytes)),
-                ).joinToString(", "),
-                style = MaterialTheme.typography.bodyLarge,
-            )
-            // Every build says which processor runs it, whether or not its export named a
-            // quantization: each backend is a separate download.
-            Text(
-                listOfNotNull(processorLabel(variant.backend), variant.quantization?.substringBefore(',')).joinToString(" · "),
+                stringResource(R.string.catalog_download_size, Format.bytes(variant.installBytes)),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -387,6 +492,18 @@ private fun VariantRow(variant: CatalogVariant, installed: Boolean, download: Do
         }
     }
 }
+
+/** What the builds of one kind share: "CPU · 4-bit weights". Each kind is a separate download. */
+@Composable
+private fun kindWords(variant: CatalogVariant): String = listOfNotNull(
+    shortProcessor(variant.backend),
+    weightBits(variant.quantization)?.let { stringResource(R.string.build_weights, it) },
+    BuildName.of(variant.installId).eightBitCache?.let { stringResource(if (it) R.string.build_cache_8 else R.string.build_cache_32) },
+).joinToString(" · ")
+
+/** What sets a catalog build apart from the others of its model. */
+@Composable
+private fun buildWords(variant: CatalogVariant): String = BuildName.of(variant.installId).let { buildWords(it, variant.context ?: it.window, variant.backend) }
 
 /** Which processor runs a build of [backend]; installs that predate the record are CPU builds. */
 @Composable

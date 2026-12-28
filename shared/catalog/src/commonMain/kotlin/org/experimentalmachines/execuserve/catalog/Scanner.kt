@@ -93,6 +93,7 @@ class ModelScanner(private val fs: FileSystemView, private val root: String) : M
             installedAtMs = manifest.installedAtMs.takeIf { it > 0 } ?: fs.modifiedMs(model),
             lab = manifest.lab ?: Labs.of(manifest.sourceModel, manifest.family ?: Families.detect(manifest.id)),
             backend = manifest.backend,
+            quantization = manifest.quantization,
         )
     }
 

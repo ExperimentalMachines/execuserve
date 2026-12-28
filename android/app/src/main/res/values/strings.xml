@@ -51,10 +51,6 @@
     <string name="status_recovered_wedge">Restarted itself at %1$s after the model stopped responding.</string>
     <string name="status_starting_hint">Opening the port</string>
     <string name="status_stopping_hint">Stopping; unfinished requests may be cancelled.</string>
-    <plurals name="tokens">
-        <item quantity="one">%s token</item>
-        <item quantity="other">%s tokens</item>
-    </plurals>
     <string name="total_served">Served</string>
     <string name="total_failed">Failed</string>
 
@@ -66,13 +62,13 @@
     <string name="connect_who">Who can connect</string>
     <string name="bind_loopback">This phone</string>
     <string name="bind_network">Your network</string>
-    <string name="connect_plain_http">Plain HTTP: anyone on the same Wi-Fi can read requests and the key. From outside your network, use Tailscale.</string>
-    <string name="connect_no_network">No network address yet. Join Wi-Fi, turn on the hotspot or connect Tailscale, and the address appears here.</string>
+    <string name="connect_plain_http">Not encrypted: others on this Wi-Fi can read requests and the key.</string>
+    <string name="connect_no_network">No network yet. Join Wi-Fi, turn on the hotspot or connect Tailscale.</string>
     <string name="connect_share_title">Share connection</string>
     <string name="connect_share_text">OpenAI base URL: %1$s\nAPI key: %2$s</string>
     <string name="connect_share_model">\nModel: %1$s</string>
     <string name="connect_local_title">For Android app developers</string>
-    <string name="connect_local_body">Android blocks plain HTTP unless the calling app allows it. Save this as res/xml/network_security_config.xml in that app, and name it in its manifest with android:networkSecurityConfig.</string>
+    <string name="connect_local_body">Android blocks plain HTTP by default. In the calling app, save this as res/xml/network_security_config.xml and name it in android:networkSecurityConfig.</string>
 
     <!-- host.NetworkKind -->
     <string name="net_this_device">This phone</string>
@@ -85,7 +81,6 @@
 
     <!-- Figures -->
     <string name="fig_device">Device</string>
-    <string name="fig_window">%1$s window</string>
     <string name="fig_battery">Battery %1$d%%</string>
     <string name="fig_battery_charging">Battery %1$d%%, charging</string>
 
@@ -97,7 +92,6 @@
     <string name="heat_critical">Critical</string>
 
     <!-- Shared labels -->
-    <string name="fact_cached">Cached</string>
 
     <!-- host.Outcome -->
     <string name="outcome_done">Completed</string>
@@ -112,12 +106,11 @@
 
     <!-- Needs attention -->
     <string name="attention_title">Needs attention</string>
-    <string name="attention_restricted">Battery usage is Restricted, so Android stops hosting as soon as you leave the app.</string>
+    <string name="attention_restricted">Battery usage is Restricted: Android stops hosting when you leave the app.</string>
     <string name="attention_notifications">Notifications are off, so Android may stop hosting without warning.</string>
 
     <!-- Request log -->
-    <string name="detail_model">Model</string>
-    <string name="detail_id">Request id</string>
+    <string name="detail_id">Request ID</string>
 
     <!-- Runs -->
     <string name="runs_all">All models</string>
@@ -125,22 +118,19 @@
     <string name="runs_export">Export all as CSV</string>
     <string name="runs_clear">Clear all</string>
     <string name="runs_clear_title">Clear the request history?</string>
-    <string name="runs_clear_body">Every stored request goes, on this phone and in the API. The counters since hosting started are kept.</string>
+    <string name="runs_clear_body">Every stored request is deleted, here and in the API.</string>
     <string name="runs_show_more">Show %1$s more (%2$s left)</string>
-    <string name="runs_none">No requests yet. They appear here as they finish, and stay across restarts.</string>
+    <string name="runs_none">No requests yet. They appear here as they finish.</string>
     <string name="runs_see_all">See all requests</string>
     <plurals name="runs_count">
         <item quantity="one">%s request</item>
         <item quantity="other">%s requests</item>
     </plurals>
-    <string name="runs_kept">Figures only: never the prompt, the reply or a key. The last 10 000 requests or 30 days.</string>
+    <string name="runs_kept">Figures only, never text or keys. Kept for 30 days, up to 10,000.</string>
     <string name="phase_queue">Queue</string>
     <string name="phase_load">Load</string>
     <string name="phase_prompt">Prompt</string>
-    <string name="phase_first_token">First token</string>
     <string name="phase_writing">Writing</string>
-    <string name="phase_total">Total</string>
-    <string name="phase_value">%1$s, %2$s tok at %3$s tok/s</string>
     <plurals name="run_threads">
         <item quantity="one">%1$d thread</item>
         <item quantity="other">%1$d threads</item>
@@ -148,7 +138,7 @@
     <string name="run_api">%1$s, %2$s</string>
     <string name="run_streamed">streamed</string>
     <string name="run_whole">whole</string>
-    <string name="check_estimated">%1$s of the %2$s prompt tokens were counted by estimate: text read ahead of the last runtime call.</string>
+    <string name="check_estimated">%1$s of the %2$s prompt tokens are an estimate.</string>
     <string name="check_decode_clocks">The runtime\'s writing time and this phone\'s clock differ by more than 10%.</string>
     <string name="check_phases">Queue, load and prompt add up to more than the time to the first token.</string>
     <string name="check_first_token">The first token is timed after the request ended.</string>
@@ -162,8 +152,6 @@
     </plurals>
     <string name="models_none">Nothing installed yet. Get a model from the catalog below.</string>
     <string name="model_raw">Raw prompts only</string>
-    <string name="fact_template">Chat template</string>
-    <string name="model_from">From %1$s</string>
     <string name="model_from_computer">Added from a computer</string>
     <string name="model_did_not_load">Did not load: %1$s</string>
     <string name="models_not_usable">Not usable</string>
@@ -175,14 +163,13 @@
     <string name="phase_done">Done</string>
     <string name="phase_failed">Failed</string>
     <string name="phase_cancelled">Cancelled</string>
-    <string name="models_computer">Add from a computer</string>
-    <string name="models_computer_note">With adb, without the catalog</string>
-    <string name="models_computer_cli">From the ExecuServe repository:</string>
-    <string name="models_computer_push">Or push Name.pte and Name.tokenizer.json into:</string>
+    <string name="models_computer">Add your own model</string>
+    <string name="models_computer_note">From a computer, with adb</string>
+    <string name="models_computer_cli">In the ExecuServe repository</string>
     <string name="catalog_title">Catalog</string>
     <string name="catalog_source">experimentalmachines on Hugging Face</string>
     <string name="catalog_recommended">Start with these</string>
-    <string name="catalog_recommended_note">CPU builds: no special chip needed. Each says the memory it takes. The whole catalog is below.</string>
+    <string name="catalog_recommended_note">CPU builds: no special chip needed.</string>
     <string name="recommended_quick">Quick, for everyday chat and long documents</string>
     <string name="recommended_stronger">Stronger answers, a little slower</string>
     <string name="recommended_compact">Small and widely used</string>
@@ -196,13 +183,13 @@
     <string name="catalog_get">Download</string>
     <string name="catalog_installed">Installed</string>
     <string name="catalog_over_budget">Larger than the exporter recommends for phones</string>
-    <string name="gpu_refused">This phone\'s GPU cannot run Vulkan builds. Try the same model\'s CPU build.</string>
+    <string name="gpu_refused">This phone\'s GPU can\'t run it. Try the CPU build.</string>
     <string name="processor_cpu">CPU (XNNPACK)</string>
     <string name="processor_gpu">GPU (Vulkan)</string>
     <string name="processor_npu_qualcomm">NPU (Qualcomm)</string>
     <string name="processor_npu_mediatek">NPU (MediaTek) prefill, CPU decode</string>
-    <string name="npu_mediatek_refused">This phone\'s NPU cannot run MediaTek builds. Try the same model\'s CPU build; it does not need the NPU.</string>
-    <string name="npu_refused">This phone\'s NPU cannot run Qualcomm builds. Try the same model\'s CPU build; it does not need the NPU.</string>
+    <string name="npu_mediatek_refused">This phone\'s NPU can\'t run it. Try the CPU build.</string>
+    <string name="npu_refused">This phone\'s NPU can\'t run it. Try the CPU build.</string>
     <string name="catalog_runtime">Exported for ExecuTorch %1$s; this app runs %2$s</string>
     <string name="delete_title">Delete %1$s?</string>
     <string name="delete_body">Frees %1$s. Clients asking for it will get model_not_found.</string>
@@ -212,11 +199,11 @@
     <string name="settings_restart_needed">Connection changes apply when hosting restarts.</string>
     <string name="settings_connection">Connection</string>
     <string name="settings_port">Port</string>
-    <string name="settings_port_note">The number at the end of the address. Change it only if another app already uses it.</string>
+    <string name="settings_port_note">Change it only if another app uses it.</string>
     <string name="settings_open_loopback">Apps on this phone can skip the key</string>
-    <string name="settings_open_loopback_note">Simpler to set up, but any app on this phone could then chat with your models. Without a key it cannot load or unload them.</string>
+    <string name="settings_open_loopback_note">Any app on this phone could then chat with your models.</string>
     <string name="settings_keys">API keys</string>
-    <string name="settings_keys_note">An app sends a key with every request. Make one per app: Requests shows which app asked, and you can limit or revoke one without the others. A new key may chat with every model, and not load or unload them.</string>
+    <string name="settings_keys_note">One key per app: you can limit or revoke it alone.</string>
     <string name="settings_key_new">New key, named for its app</string>
     <string name="key_permissions">Permissions</string>
     <string name="key_permissions_done">Done</string>
@@ -229,16 +216,15 @@
     </plurals>
     <string name="key_can_watch">Cannot chat</string>
     <string name="key_built_in">Chat in this app uses this key.</string>
-    <string name="key_perm_open_loopback">Apps on this phone can skip the key (above): without one, any app may chat with every model, whatever this key allows.</string>
+    <string name="key_perm_open_loopback">Apps on this phone can skip the key, and so these limits.</string>
     <string name="key_can_load">Loads and unloads</string>
     <string name="key_perm_chat">Chat</string>
-    <string name="key_perm_chat_note">Ask for answers. A request for a model not in memory loads it, as it must to answer.</string>
+    <string name="key_perm_chat_note">Also loads the model it asks for.</string>
     <string name="key_perm_load">Load and unload models</string>
-    <string name="key_perm_load_note">Every app on this phone shares what is in memory: an unload makes another app\'s next request wait for its model to load again, and a load can push out the model another app is using.</string>
+    <string name="key_perm_load_note">Affects every app: they share what is in memory.</string>
     <string name="key_perm_all_models">Every model</string>
-    <string name="key_perm_all_models_note">Including models installed later. Off: only the models ticked below, the only ones this key\'s requests can bring into memory.</string>
+    <string name="key_perm_all_models_note">Including ones installed later.</string>
     <string name="key_perm_not_installed">%1$s (not installed)</string>
-    <string name="key_perm_applies">Changes apply from this key\'s next request. Every key may still read the server\'s status.</string>
     <string name="settings_model">Replies</string>
     <string name="settings_reasoning">Reasoning</string>
     <string name="settings_when_unset">Used when the client does not set it</string>
@@ -248,16 +234,16 @@
     <string name="settings_temperature">Temperature</string>
     <string name="settings_temperature_greedy">0 (greedy)</string>
     <string name="settings_keep_reasoning">Reuse earlier reasoning</string>
-    <string name="settings_keep_reasoning_note">Faster follow-ups on reasoning models; the model re-reads its old thinking</string>
+    <string name="settings_keep_reasoning_note">Faster follow-ups. The model re-reads its old thinking.</string>
     <string name="settings_threads">CPU threads</string>
     <string name="settings_threads_now">%1$d in use now</string>
     <string name="settings_threads_idle">Shown once a model loads</string>
     <string name="threads_auto">Automatic</string>
-    <string name="settings_threads_note">A change unloads the models in memory; they load again with it when a request needs them. Compare the prefill and decode speeds in Requests to find the count that suits this phone.</string>
+    <string name="settings_threads_note">Changing it unloads the models in memory.</string>
     <string name="settings_background">Background operation</string>
     <string name="settings_boot">Start when the phone starts</string>
     <string name="settings_autostart_title">Autostart (HyperOS)</string>
-    <string name="settings_autostart">Allow it, or HyperOS will not bring the server back after the app stops unexpectedly, nor start it with the phone. The app cannot check this setting itself.</string>
+    <string name="settings_autostart">HyperOS needs this to restart hosting by itself. The app can\'t check it.</string>
     <string name="settings_wake">Keep the CPU awake</string>
     <string name="wake_always">While hosting</string>
     <string name="wake_busy">Only when busy</string>
@@ -271,7 +257,7 @@
     <string name="settings_battery_floor_note">Only when not charging</string>
     <string name="battery_below">Below %1$d%%</string>
     <string name="settings_optimisation">Battery optimisation</string>
-    <string name="settings_optimisation_on">On. If requests stall after long idle periods, choose ExecuServe in the list and set it to not optimised; the foreground service alone was enough on the phones tested.</string>
+    <string name="settings_optimisation_on">On. Turn it off only if requests stall after long idle periods.</string>
     <string name="settings_optimisation_off">Exempt: Android will not defer the app.</string>
     <string name="settings_limits">Request limits</string>
     <string name="settings_limits_summary" tools:ignore="PluralsCandidate">Queue of %1$d, %2$d per client, timeouts</string>
@@ -281,9 +267,9 @@
     <string name="settings_request_timeout">Longest request</string>
     <string name="unit_seconds">s</string>
     <string name="settings_advanced">Advanced</string>
-    <string name="settings_advanced_summary">Other names for this phone, web apps, starting from other apps</string>
+    <string name="settings_advanced_summary">Host names, web apps, starting from other apps</string>
     <string name="settings_hosts">Other names for this phone</string>
-    <string name="settings_hosts_note">A Tailscale MagicDNS name, say; requests naming any other host are refused</string>
+    <string name="settings_hosts_note">Such as a Tailscale name. Any other name is refused.</string>
     <string name="settings_cors">Browser origins (CORS)</string>
     <string name="settings_cors_note">Web apps allowed to call the API</string>
     <string name="settings_external">Other apps may ask to start it</string>
@@ -335,7 +321,7 @@
     <string name="notif_wedged">The runtime stopped responding</string>
     <string name="alert_download_failed">Could not download %1$s</string>
     <string name="alert_restricted_title">ExecuServe is restricted in the background</string>
-    <string name="alert_restricted_text">Battery usage is set to Restricted, so Android stops hosting when you leave the app.</string>
+    <string name="alert_restricted_text">Battery usage is Restricted: Android stops hosting when you leave the app.</string>
     <string name="alert_wedged_title">The model stopped responding</string>
     <string name="alert_wedged_text">ExecuServe restarted itself to recover.</string>
     <string name="unknown_error">Unknown error</string>
@@ -346,14 +332,14 @@
     <string name="qr_close">Close</string>
     <string name="qr_local">Generated on this device. Scan to transfer this exact value.</string>
     <string name="qr_unavailable">This value is too large for a QR code. Use Copy instead.</string>
-    <string name="qr_reveal_note">This QR contains your API key. Anyone who scans it can use the server. Reveal it only when you are ready to scan. It hides after one minute.</string>
+    <string name="qr_reveal_note">This code holds your API key: anyone who scans it can use the server. It hides after a minute.</string>
     <string name="qr_reveal">Reveal QR code</string>
-    <string name="qr_visible_key">Anyone viewing this screen can scan and use this key. Hidden after one minute; the key itself stays valid.</string>
+    <string name="qr_visible_key">Anyone who sees this can use the key. It hides after a minute.</string>
 
     <!-- Reporting a model reply (Play's generative-AI policy). -->
     <string name="report_action">Report this reply</string>
     <string name="report_title">Report this reply</string>
-    <string name="report_intro">Replies come from the model you chose, not from ExecuServe. Choose what is wrong; you will see the whole report and pick where it goes before anything is sent.</string>
+    <string name="report_intro">Replies come from the model, not ExecuServe. You see the whole report before it is sent.</string>
     <string name="report_reason_offensive">Offensive or hateful</string>
     <string name="report_reason_harmful">Harmful or dangerous</string>
     <string name="report_reason_sexual">Sexual content</string>
@@ -380,7 +366,7 @@
     <string name="chat_no_models_note">Download one from the catalog, or copy a .pte export onto the phone.</string>
     <string name="chat_no_models_action">Open Library</string>
     <string name="chat_welcome">Talk to %1$s</string>
-    <string name="chat_welcome_note">Replies come from the model on this phone, through the same API and queue your apps use. This conversation isn\'t saved.</string>
+    <string name="chat_welcome_note">Answers come from this phone. This conversation isn\'t saved.</string>
     <string name="chat_suggest_plan">Plan my day in five steps</string>
     <string name="chat_suggest_explain">Explain a KV cache simply</string>
     <string name="chat_suggest_write">Write a haiku about this phone</string>
@@ -399,13 +385,13 @@
     <string name="processor_short_gpu">GPU</string>
     <string name="processor_short_qualcomm">NPU (Qualcomm)</string>
     <string name="processor_short_mediatek">NPU (MediaTek)</string>
-    <string name="dictation_unavailable">This phone has no offline speech recognition, and ExecuServe will not use the online kind.</string>
+    <string name="dictation_unavailable">This phone has no offline speech recognition, the only kind ExecuServe uses.</string>
     <string name="dictation_failed">Dictation stopped unexpectedly.</string>
     <string name="dictation_permission">Dictation needs permission to record audio.</string>
-    <string name="dictation_language">No offline language pack for this language yet. Android downloads them from its speech settings.</string>
+    <string name="dictation_language">No offline pack for this language. Get one in Android\'s speech settings.</string>
     <string name="dictation_busy">The speech recogniser is busy. Try again.</string>
     <string name="speech_failed">Read aloud could not start. Check Android\'s text-to-speech settings.</string>
-    <string name="speech_no_voice">No offline voice for this language is installed. Add one in Android\'s text-to-speech settings; ExecuServe will not use a network voice.</string>
+    <string name="speech_no_voice">No offline voice for this language. Add one in Android\'s text-to-speech settings.</string>
     <string name="chat_send">Send</string>
     <string name="chat_stop">Stop</string>
     <string name="chat_new">New chat</string>
@@ -423,30 +409,26 @@
     <string name="chat_phase_writing">Writing…</string>
     <string name="chat_loading_model">Loading the model…</string>
     <string name="chat_manage_models">Manage models</string>
-    <string name="chat_manage_models_note">Download, import or remove models in the Library</string>
+    <string name="chat_manage_models_note">Download or remove models in the Library</string>
     <string name="stat_rate">%1$s tok/s</string>
     <string name="chat_phase_loading">Loading the model into memory…</string>
     <string name="chat_phase_queued">Waiting for another request to finish…</string>
     <string name="chat_stopped">Stopped</string>
-    <string name="chat_http_error">The server said %1$d: %2$s</string>
-    <string name="chat_prefill">Prefill %1$s tok/s</string>
-    <string name="chat_decode">Decode %1$s tok/s</string>
+    <string name="chat_no_reply">No reply: the model couldn\'t load.</string>
+    <string name="chat_http_error">%2$s (%1$d)</string>
     <string name="settings_performance">Performance</string>
-    <string name="settings_connection_note">Who can connect, the browser sign-in code, and the address, key and an example request for apps are on Hosting under Connect.</string>
-    <string name="chat_switch_unloads">loads, unloading %1$s</string>
+    <string name="settings_connection_note">The address and sign-in codes are on Hosting.</string>
     <string name="chat_no_template_title">No installed model can chat</string>
-    <string name="chat_no_template_note">These models have no chat template, so they answer raw prompts only, through the Completions API. Get a chat model from the Library.</string>
-    <string name="chat_switch_loads">loads into memory</string>
+    <string name="chat_no_template_note">These models can\'t chat, only complete text through the API. Get a chat model from the Library.</string>
     <string name="chat_load_failed">couldn\'t load</string>
-    <string name="now_title">Now</string>
     <string name="now_loading">Loading the model</string>
     <string name="now_reading">Reading the prompt</string>
     <string name="now_writing">Writing the reply</string>
     <plurals name="now_waiting">
-        <item quantity="one">%d more waiting · one request runs at a time</item>
-        <item quantity="other">%d more waiting · one request runs at a time</item>
+        <item quantity="one">%d waiting</item>
+        <item quantity="other">%d waiting</item>
     </plurals>
-    <string name="models_memory_on_hosting">A model loads into memory when an app asks for it. Hosting shows each model\'s ID and chooses which load at start.</string>
+    <string name="models_memory_on_hosting">Models load when an app asks for them.</string>
     <string name="models_use_on_hosting">Use on Hosting</string>
     <string name="models_resolve_on_hosting">Resolve on Hosting</string>
     <plurals name="notif_ready_models">
@@ -458,7 +440,76 @@
     <string name="memory_unknown">Memory needed to run: not known for this build</string>
     <string name="memory_npu">Runs in the NPU\'s own memory, which this app can\'t measure</string>
     <string name="memory_tight">Tight: Android may close other apps to make room.</string>
-    <string name="memory_wont_fit">More than this phone can spare (%1$s): it won\'t load. Try a smaller window.</string>
+    <string name="memory_wont_fit">More memory than this phone has (%1$s). Try a smaller window.</string>
     <string name="catalog_download_size">%1$s download</string>
     <string name="start_timeout">Hosting did not start within 30 seconds.</string>
+    <string name="period_day">24 hours</string>
+    <string name="period_week">7 days</string>
+    <string name="period_month">30 days</string>
+    <string name="measure_requests">Requests</string>
+    <string name="measure_requests_note">%1$s not completed</string>
+    <string name="measure_first_token">Time to first token</string>
+    <string name="measure_writing">Writing speed</string>
+    <string name="measure_typical">median</string>
+    <string name="measure_reused">Prompt reused</string>
+    <string name="measure_reused_note">of prompt tokens</string>
+    <string name="chart_by_hour">%1$s by hour</string>
+    <string name="chart_by_day">%1$s by day</string>
+    <string name="chart_not_completed">Not completed</string>
+    <string name="chart_slot">%1$s: %2$s</string>
+    <string name="chart_slot_none">%1$s: no requests</string>
+    <string name="chart_slot_requests">%1$s: %2$s completed, %3$s not</string>
+    <string name="clients_share">%1$s · %2$s</string>
+    <plurals name="clients_more">
+        <item quantity="one">and %1$d more client</item>
+        <item quantity="other">and %1$d more clients</item>
+    </plurals>
+    <plurals name="requests">
+        <item quantity="one">%1$s request</item>
+        <item quantity="other">%1$s requests</item>
+    </plurals>
+    <plurals name="builds">
+        <item quantity="one">%1$d build</item>
+        <item quantity="other">%1$d builds</item>
+    </plurals>
+    <string name="runs_all_clients">All clients</string>
+    <string name="runs_filter_model">Model</string>
+    <string name="runs_filter_client">Client</string>
+    <string name="runs_none_match">No requests match.</string>
+    <string name="phase_other">Other</string>
+    <string name="detail_time">Time: %1$s</string>
+    <string name="detail_first_token">The first token came after %1$s.</string>
+    <string name="detail_tokens_at">%1$s tokens at %2$s tok/s</string>
+    <string name="detail_tokens">Tokens</string>
+    <string name="detail_prompt">Prompt</string>
+    <string name="detail_reused">Reused</string>
+    <string name="detail_reused_note">In memory from an earlier request, not read again</string>
+    <string name="detail_read">Read</string>
+    <string name="detail_reply">Reply</string>
+    <string name="detail_origin">Request</string>
+    <string name="detail_client">Client</string>
+    <string name="search_models">Search models</string>
+    <string name="search_clear">Clear the search</string>
+    <string name="search_none">No model matches.</string>
+    <string name="model_source">Source</string>
+    <string name="model_processor">Runs on</string>
+    <string name="model_weights">Weights</string>
+    <string name="model_installed_on">Installed</string>
+    <string name="models_group_loaded">%1$d in memory</string>
+    <string name="memory_risky">Risky: Android may close other apps, or this one.</string>
+    <string name="key_time_none">No limit</string>
+    <plurals name="key_time_minutes">
+        <item quantity="one">%1$d min an hour</item>
+        <item quantity="other">%1$d min an hour</item>
+    </plurals>
+    <plurals name="key_time_summary">
+        <item quantity="one">Limited to %1$d minute an hour</item>
+        <item quantity="other">Limited to %1$d minutes an hour</item>
+    </plurals>
+    <string name="key_time_left">Left now: %1$s</string>
+    <string name="key_perm_load_limited">Can\'t load or unload models while limited.</string>
+    <string name="clients_title">Phone time by client</string>
+    <string name="search_fits">Fits this phone</string>
+    <string name="key_time">Phone time</string>
+    <string name="key_time_note">How long it may keep this phone busy.</string>
 </resources>

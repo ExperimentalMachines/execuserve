@@ -54,6 +54,8 @@ class Engine(
     config: EngineConfig = EngineConfig(),
     private val environment: StateFlow<Environment> = MutableStateFlow(Environment()),
     private val clock: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+    /** Runs finished before this engine started, from the history: what each limited key already used. */
+    pastRuns: List<JobRecord> = emptyList(),
     /** Called once when a native call outlives its cancellation; the platform restarts. */
     private val onWedged: () -> Unit = {},
 ) {
@@ -79,6 +81,11 @@ class Engine(
     private val lock = Mutex()
     private val queue = ArrayList<Item>()
     private val perClient = HashMap<String, Int>()
+    private val phoneTime = PhoneTime(pastRuns)
+
+    /** When each client last had a turn, as a count of turns; see [pickLocked]. */
+    private val lastTurn = HashMap<String, Long>()
+    private var turns = 0L
     private var stopping = false
 
     private val wake = Channel<Unit>(Channel.CONFLATED)
@@ -91,6 +98,9 @@ class Engine(
     @Volatile private var current: Job? = null
 
     @Volatile private var wedged = false
+
+    /** Clients with a request waiting, for the running one to know whether to give way. */
+    @Volatile private var waitingClients: Set<String> = emptySet()
 
     /** Windows of models that have been opened, for the length check at admission. */
     @Volatile private var knownWindows: Map<String, Int> = emptyMap()
@@ -160,9 +170,32 @@ class Engine(
      *
      * @throws Refusal with the reason, so the HTTP layer can answer with a real status.
      */
-    suspend fun submit(request: GenerationRequest): Job {
+    suspend fun submit(request: GenerationRequest): Job = counted { admit(request) }
+
+    /**
+     * Refuses [client] when its phone time is used up. [submit] checks again; this is for the
+     * HTTP layer to say so before it reads a body it would only throw away.
+     */
+    suspend fun requireTime(client: ClientId) = counted { lock.withLock { requireTimeLocked(client) } }
+
+    /** What is left of [client]'s phone time, or null when it has no limit. */
+    suspend fun timeLeftMs(client: ClientId): Long? = client.hourlyMs?.let { hourly -> lock.withLock { phoneTime.leftMs(client.id, hourly, clock()) } }
+
+    private fun requireTimeLocked(client: ClientId) {
+        val hourly = client.hourlyMs ?: return
+        val wait = phoneTime.waitMs(client.id, hourly, clock())
+        if (wait > 0) throw Refusal.OutOfTime(outOfTime(hourly, wait), wait)
+    }
+
+    private fun outOfTime(hourlyMs: Long, waitMs: Long): String {
+        val seconds = (waitMs + Units.MS_PER_SECOND - 1) / Units.MS_PER_SECOND
+        val wait = if (seconds < SECONDS_PER_MINUTE) "$seconds s" else "${(seconds + SECONDS_PER_MINUTE - 1) / SECONDS_PER_MINUTE} min"
+        return "This key has used its phone time (${hourlyMs / Units.MS_PER_MINUTE} minutes an hour). Try again in $wait."
+    }
+
+    private inline fun <T> counted(admission: () -> T): T {
         try {
-            return admit(request)
+            return admission()
         } catch (refusal: Refusal) {
             _status.update { it.copy(totals = it.totals.copy(refused = it.totals.refused + 1)) }
             throw refusal
@@ -186,6 +219,7 @@ class Engine(
         val job = lock.withLock {
             if (stopping) throw Refusal.Unavailable("The server is stopping.")
             if (entry.id in retiring) throw Refusal.UnknownModel(request.model, models.all().map { it.id } - retiring)
+            requireTimeLocked(request.client)
             val waiting = queue.count { it is Item.Generate }
             if (waiting >= cfg.maxQueued) {
                 throw Refusal.QueueFull(
@@ -272,12 +306,10 @@ class Engine(
     /**
      * Marks [id] as failed, as a load failure would: it is refused with [reason] until
      * [forgetFailures]. For a failure the engine could not see, such as the system killing the
-     * process while the model ran.
+     * process while the model ran. Null forgets [id]'s failure alone, so a deliberate retry
+     * reaches the runtime again.
      */
-    suspend fun recordFailure(id: String, reason: String) = command(Action.SetFailure(id, reason))
-
-    /** Forgets [id]'s failure alone, so a deliberate retry reaches the runtime again. */
-    suspend fun forgetFailure(id: String) = command(Action.SetFailure(id, null))
+    suspend fun recordFailure(id: String, reason: String?) = command(Action.SetFailure(id, reason))
 
     /**
      * Queues [action] for the lane and waits for it. Commands share the request queue's bound,
@@ -362,10 +394,6 @@ class Engine(
      *
      * @throws Refusal as [submit] would.
      */
-    /** About how many tokens [request]'s prompt is, rendered as it would be run: an estimate. */
-    fun estimatePromptTokens(request: GenerationRequest): Int = // Counted whatever its length: a count is how a client learns that it is too long.
-        (render(request, checkWindow = false).length + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN
-
     fun render(request: GenerationRequest, checkWindow: Boolean = true): String {
         val entry = models.resolve(request.model) ?: throw Refusal.UnknownModel(request.model, models.all().map { it.id })
         return prepare(entry, request.copy(client = ClientId(RENDER_ONLY, RENDER_ONLY)), checkWindow).text
@@ -509,7 +537,10 @@ class Engine(
                 purgeLocked(clock())
                 pickLocked(clock())?.also {
                     queue.remove(it)
-                    if (it is Item.Generate) current = it.job
+                    if (it is Item.Generate) {
+                        current = it.job
+                        lastTurn[it.job.request.client.id] = ++turns
+                    }
                     publishQueueLocked()
                 }
             }
@@ -519,18 +550,21 @@ class Engine(
     }
 
     /**
-     * Commands go in arrival order. Among requests, the oldest one whose model is already
-     * resident goes first, unless the oldest of all has waited past the affinity limit: a
-     * preference that stops two clients on two models from reloading on every request, with
-     * a bound on how long it may pass anyone over.
+     * Commands go in arrival order. Clients take turns: the next request is the oldest one of
+     * the client whose last turn began longest ago, one that has had none first, so a client
+     * with many requests waiting does not hold up the others. In that order, the first whose
+     * model is already resident goes, unless the first of all has waited past the affinity
+     * limit: a preference that stops two clients on two models from reloading on every
+     * request, with a bound on how long it may pass anyone over.
      */
     private fun pickLocked(now: Long): Item? {
         val head = queue.firstOrNull() ?: return null
         if (head is Item.Command) return head
-        val oldest = queue.first { it is Item.Generate } as Item.Generate
-        if (oldest.job.model.id in residents) return oldest
-        if (now - oldest.job.submittedAtMs >= config.maxAffinityWaitMs) return oldest
-        return queue.firstOrNull { it is Item.Generate && it.job.model.id in residents } ?: oldest
+        // A stable sort: a client's own requests, and clients that have had no turn, stay in arrival order.
+        val order = queue.filterIsInstance<Item.Generate>().sortedBy { lastTurn[it.job.request.client.id] ?: 0 }
+        val next = order.first()
+        if (now - next.job.submittedAtMs >= config.maxAffinityWaitMs) return next
+        return order.firstOrNull { it.job.model.id in residents } ?: next
     }
 
     /** Fails queued jobs that were cancelled or waited too long. Under [lock]. */
@@ -565,6 +599,24 @@ class Engine(
         if (left <= 0) perClient.remove(id) else perClient[id] = left
     }
 
+    /**
+     * Charges [job] for the time it held the lane, before the next one is picked, and refuses
+     * whatever else its client has waiting when that used up its phone time. Under [lock].
+     */
+    private fun chargeLocked(job: Job, startedAtMs: Long) {
+        val client = job.request.client
+        val now = clock()
+        phoneTime.charge(client.id, now, now - startedAtMs)
+        val hourly = client.hourlyMs ?: return
+        val wait = phoneTime.waitMs(client.id, hourly, now)
+        if (wait <= 0) return
+        queue.filterIsInstance<Item.Generate>().filter { it.job.request.client.id == client.id }.forEach { waiting ->
+            queue.remove(waiting)
+            releaseLocked(waiting.job)
+            fail(waiting.job, FailureKind.OUT_OF_TIME, outOfTime(hourly, wait), wait)
+        }
+    }
+
     private suspend fun runJob(job: Job) {
         val started = clock()
         job.startedAtMs = started
@@ -589,6 +641,7 @@ class Engine(
             withContext(NonCancellable) {
                 lock.withLock {
                     releaseLocked(job)
+                    chargeLocked(job, started)
                     publishQueueLocked()
                 }
             }
@@ -692,6 +745,7 @@ class Engine(
                 }
                 val out = pipeline.accept(fragment)
                 if (!out.isEmpty) job.emit(JobEvent.Delta(out.content, out.reasoning))
+                if (givesWay(job, now - firstTokenAt)) pipeline.cutHere()
                 if (now - lastProgressAt >= PROGRESS_MS) {
                     lastProgressAt = now
                     _status.update { it.copy(running = currentProgress(pipeline.tokens, firstTokenAt)) }
@@ -721,13 +775,16 @@ class Engine(
         if (!tail.isEmpty) job.emit(JobEvent.Delta(tail.content, tail.reasoning))
         job.cancelled?.let { return fail(job, it, cancelMessage(it)) }
 
-        // Accounting. The runtime counts the generate call's own prompt; text fed ahead is
-        // estimated at that call's characters-per-token rate, since there is no tokenizer
+        // Accounting. The runtime's own position after the prompt is the exact count, however
+        // the text was split. Without it the call's own prompt is counted, and text fed ahead
+        // is estimated at that call's characters-per-token rate, since there is no tokenizer
         // on this side of the runtime.
+        // Asked only then: with nothing fed ahead the runtime's own count is the whole of it.
+        val exact = if (fedChars == 0) null else session.promptEnd?.takeIf { firstTokenAt > 0 && it > reused }
         val tailTokens = outcome.promptTokens.takeIf { it > 0 } ?: (fresh.length / CHARS_PER_TOKEN).coerceAtLeast(1)
         val aheadTokens = if (fedChars == 0) 0 else (fedChars.toLong() * tailTokens / fresh.length.coerceAtLeast(1)).toInt()
-        val promptTokens = reused + aheadTokens + tailTokens
-        val completionTokens = pipeline.tokens
+        val promptTokens = exact ?: (reused + aheadTokens + tailTokens)
+        val completionTokens = maxOf(pipeline.tokens, outcome.generatedTokens - pipeline.late)
         // The last token sampled is never fed back: a stop or an end ends the loop first.
         resident.heldTokens = promptTokens + (completionTokens - 1).coerceAtLeast(0)
         if (window != null && resident.heldTokens >= window - 1) windowFilled = true
@@ -787,7 +844,7 @@ class Engine(
                 prompt = result.promptTokens,
                 completion = completionTokens,
                 cached = reused,
-                estimated = aheadTokens,
+                estimated = if (exact == null) aheadTokens else 0,
                 loadMs = loadMs,
                 prefillMs = prefillMs,
                 decodeMs = decodeMs,
@@ -838,6 +895,10 @@ class Engine(
         _status.update { it.copy(broken = broken.toMap()) }
     }
 
+    /** Whether [job], [writingMs] into its reply, should end it because its client is limited and another one waits. */
+    private fun givesWay(job: Job, writingMs: Long): Boolean =
+        job.request.client.hourlyMs != null && writingMs >= config.giveWayAfterMs && waitingClients.any { it != job.request.client.id }
+
     /** Unloads [id] and forgets its replies. On the lane. */
     private fun forget(id: String) {
         residents[id]?.let(::evict)
@@ -872,6 +933,10 @@ class Engine(
         }
         broken[entry.id]?.let { throw RuntimeFailure(it) }
         if (entry.id in retiring) throw RuntimeFailure("'${entry.id}' is being deleted.")
+        runtime.unusable(entry.files)?.let {
+            setFailure(entry.id, it)
+            throw RuntimeFailure(it)
+        }
         makeRoomFor(entry)
         setLane(LaneState.LOADING, running = current?.let { running(it, 0, 0) }, loading = entry.id)
         // Watched like a generation: a load whose native call never returns would otherwise
@@ -1007,10 +1072,10 @@ class Engine(
     // Bookkeeping
     // ------------------------------------------------------------------------------------
 
-    private fun fail(job: Job, kind: FailureKind, message: String) {
+    private fun fail(job: Job, kind: FailureKind, message: String, retryAfterMs: Long? = null) {
         if (job.isComplete) return
         record(job, null, kind)
-        job.complete(JobEvent.Failed(Failure(kind, message)))
+        job.complete(JobEvent.Failed(Failure(kind, message, retryAfterMs)))
     }
 
     /** What one finished generation measured, for its record. */
@@ -1093,8 +1158,9 @@ class Engine(
     }
 
     private fun publishQueueLocked() {
-        val waiting = queue.count { it is Item.Generate }
-        _status.update { it.copy(queued = waiting) }
+        val waiting = queue.filterIsInstance<Item.Generate>()
+        waitingClients = waiting.map { it.job.request.client.id }.toSet()
+        _status.update { it.copy(queued = waiting.size) }
     }
 
     private fun publishResidents() {
@@ -1155,6 +1221,7 @@ class Engine(
         const val THERMAL_RETRY_MS = 60_000L
         const val BATTERY_RETRY_MS = 300_000L
         const val MIN_RETRY_MS = 1_000L
+        const val SECONDS_PER_MINUTE = 60L
 
         /** What an unknown battery level counts as: never the reason to refuse work. */
         const val FULL_BATTERY_PERCENT = 100
@@ -1172,3 +1239,9 @@ class Engine(
         const val PROBE = "\u0001execuserve-probe\u0001"
     }
 }
+
+/**
+ * About how many tokens [request]'s prompt is, rendered as it would be run: an estimate, and
+ * whatever its length, since a count is how a client learns that it is too long.
+ */
+fun Engine.estimatePromptTokens(request: GenerationRequest): Int = (render(request, checkWindow = false).length + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN

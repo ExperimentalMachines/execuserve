@@ -109,7 +109,7 @@ data class HostSettings(
 /** The values each setting may take, for any console to offer. */
 object Choices {
     val PORTS = 1024..65_535
-    val TEMPERATURES = listOf(0f, 0.2f, 0.4f, 0.6f, 0.7f, 0.8f, 1.0f, 1.2f)
+    val TEMPERATURES = listOf(0f, 0.2f, 0.4f, 0.6f, 0.7f, 0.8f, 1.0f)
     val IDLE_UNLOAD_MINUTES = listOf(0, 5, 15, 60)
     val BATTERY_FLOORS = listOf(0, 10, 20, 30)
 

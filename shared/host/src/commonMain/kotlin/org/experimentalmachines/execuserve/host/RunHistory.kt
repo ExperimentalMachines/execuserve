@@ -1,5 +1,6 @@
 package org.experimentalmachines.execuserve.host
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,6 +51,14 @@ class RunHistory(
     private val _runs = MutableStateFlow<List<JobRecord>>(emptyList())
     val runs: StateFlow<List<JobRecord>> = _runs.asStateFlow()
 
+    private val read = CompletableDeferred<Unit>()
+
+    /** Every stored run, once they have been read: [runs] is empty until then. */
+    suspend fun past(): List<JobRecord> {
+        read.await()
+        return runs.value
+    }
+
     /** Lines in the store, to know when to compact it. */
     private var stored = 0
 
@@ -58,13 +67,18 @@ class RunHistory(
 
     init {
         scope.launch {
-            lock.withLock {
-                val lines = store.readLines()
-                val kept = keep(lines.mapNotNull(RunCodec::decode))
-                stored = lines.size
-                oldestStoredMs = kept.firstOrNull()?.finishedAtMs ?: Long.MAX_VALUE
-                if (kept.size < lines.size) compact(kept)
-                _runs.value = kept.asReversed()
+            try {
+                lock.withLock {
+                    val lines = store.readLines()
+                    val kept = keep(lines.mapNotNull(RunCodec::decode))
+                    stored = lines.size
+                    oldestStoredMs = kept.firstOrNull()?.finishedAtMs ?: Long.MAX_VALUE
+                    if (kept.size < lines.size) compact(kept)
+                    _runs.value = kept.asReversed()
+                }
+            } finally {
+                // A history that cannot be read must not keep hosting from starting.
+                read.complete(Unit)
             }
         }
     }

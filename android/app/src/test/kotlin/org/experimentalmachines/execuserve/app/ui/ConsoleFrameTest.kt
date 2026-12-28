@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -123,8 +124,8 @@ class ConsoleFrameTest {
         assertTrue("Content crosses right inset: $body", body.right.value <= scenario.width - scenario.right - gutter)
         assertTrue("Content overlaps header: $body", body.top.value >= header.bottom.value)
         assertTrue("Content crosses bottom inset: $body", body.bottom.value <= scenario.height - scenario.bottom)
-        compose.onNodeWithText("Copy").assertIsDisplayed()
-        val copy = compose.onNodeWithText("Copy").getUnclippedBoundsInRoot()
+        compose.onNodeWithContentDescription("Copy", substring = true).assertIsDisplayed()
+        val copy = compose.onNodeWithContentDescription("Copy", substring = true).getUnclippedBoundsInRoot()
         assertTrue("Copy action crosses right edge: $copy", copy.right.value <= body.right.value)
     }
 

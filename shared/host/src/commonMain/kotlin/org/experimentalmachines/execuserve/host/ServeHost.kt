@@ -203,6 +203,8 @@ class ServeHost(
             config = current.engineConfig().copy(memoryBudgetBytes = platform.memoryBudgetBytes),
             environment = platform.environment,
             clock = clock,
+            // Waited for: a key past its phone time is still past it after a restart.
+            pastRuns = history.past(),
             onWedged = onWedged,
         )
         engine.start()
@@ -298,11 +300,14 @@ class ServeHost(
 
     suspend fun load(id: String) = act { it.load(id) }
 
+    /** What is left of [key]'s phone time this hour; null when it has no limit or hosting is stopped. */
+    suspend fun timeLeftMs(key: ApiKey): Long? = engine?.timeLeftMs(key.client)
+
     /** Loads [id] again after a failure: the person asked, so the recorded failure is set aside. */
     suspend fun retry(id: String) {
         platform.setQuarantined(id, false)
         act {
-            it.forgetFailure(id)
+            it.recordFailure(id, null)
             it.load(id)
         }
     }

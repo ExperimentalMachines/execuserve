@@ -26,6 +26,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.experimentalmachines.execuserve.engine.Engine
+import org.experimentalmachines.execuserve.engine.FailureKind
+import org.experimentalmachines.execuserve.engine.JobRecord
 import org.experimentalmachines.execuserve.engine.ModelEntry
 import org.experimentalmachines.execuserve.engine.ModelFiles
 import org.experimentalmachines.execuserve.engine.StaticModelSource
@@ -48,22 +50,28 @@ class PermissionsTest {
     private val watcher = ApiKey("watch", "Watcher", "sk-watch", KeyPermissions(chat = false))
     private val alphaManager = ApiKey("manager", "Alpha manager", "sk-manager", KeyPermissions(loadUnload = true, models = setOf("alpha")))
 
-    private fun serve(settings: ServerSettings = ServerSettings(), block: suspend (HttpClient, Engine) -> Unit) = testApplication {
-        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val engine = Engine(FakeRuntime(), StaticModelSource(models), dispatcher, scope)
-        engine.start()
-        val ctx = ServerContext(engine, settings, StaticKeys(listOf(full, chat, alphaOnly, watcher, alphaManager)), { emptySet() }, "test", { 1_700_000_000 })
-        application { execuServe(ctx) }
-        val http = createClient { defaultRequest { if (HttpHeaders.Host !in headers) header(HttpHeaders.Host, "localhost:8080") } }
-        try {
-            block(http, engine)
-        } finally {
-            engine.stop(0)
-            scope.cancel()
-            dispatcher.close()
+    private val limited = ApiKey("limited", "Limited", "sk-limited", KeyPermissions(loadUnload = true, phoneMinutes = 5))
+
+    private fun serve(settings: ServerSettings = ServerSettings(), past: List<JobRecord> = emptyList(), block: suspend (HttpClient, Engine) -> Unit) =
+        testApplication {
+            val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val engine = Engine(FakeRuntime(), StaticModelSource(models), dispatcher, scope, pastRuns = past)
+            engine.start()
+            val ctx =
+                ServerContext(engine, settings, StaticKeys(listOf(full, chat, alphaOnly, watcher, alphaManager, limited)), {
+                    emptySet()
+                }, "test", { 1_700_000_000 })
+            application { execuServe(ctx) }
+            val http = createClient { defaultRequest { if (HttpHeaders.Host !in headers) header(HttpHeaders.Host, "localhost:8080") } }
+            try {
+                block(http, engine)
+            } finally {
+                engine.stop(0)
+                scope.cancel()
+                dispatcher.close()
+            }
         }
-    }
 
     private suspend fun HttpClient.read(path: String, key: ApiKey) = get(path) { header(HttpHeaders.Authorization, "Bearer ${key.secret}") }
 
@@ -99,6 +107,42 @@ class PermissionsTest {
         assertEquals(listOf("alpha"), engine.resident(), "no refused call changed what is in memory")
         assertEquals(HttpStatusCode.OK, http.send("/v1/execuserve/models/alpha/unload", full).status)
         assertEquals(emptyList(), engine.resident())
+    }
+
+    /** [limited], after a run that held the phone for [laneMs]. */
+    private fun ran(laneMs: Long) = JobRecord(
+        "r", "alpha", "Limited", System.currentTimeMillis(), null, FailureKind.CLIENT_GONE, 0, 0, 0, 0, laneMs, clientId = limited.client.id,
+    )
+
+    @Test
+    fun aKeyOutOfPhoneTimeIsToldWhenToComeBackOnEveryRouteThatAsks() = serve(past = listOf(ran(7 * 60_000))) { http, _ ->
+        // Refused before the body is read: this one is not even JSON.
+        for (path in listOf("/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages")) {
+            val refused = http.send(path, limited, "not json", anthropic = path.endsWith("messages"))
+            assertEquals(HttpStatusCode.TooManyRequests, refused.status, path)
+            // Two minutes over, at five minutes an hour.
+            assertTrue(refused.headers["Retry-After"]!!.toInt() in 24 * 60 - 5..24 * 60 + 1, refused.headers["Retry-After"])
+            assertEquals("false", refused.headers["x-should-retry"], path)
+        }
+        assertEquals("rate_limit_exceeded", http.send("/v1/chat/completions", limited, chatBody("alpha")).code())
+        assertEquals(HttpStatusCode.OK, http.send("/v1/chat/completions", chat, chatBody("alpha")).status, "another key is not touched")
+        val time = json(http.read("/v1/execuserve/status", limited).bodyAsText())["phone_time"]!!.jsonObject
+        assertEquals("5", time["minutes_per_hour"]!!.jsonPrimitive.content)
+        assertEquals("0", time["seconds_left"]!!.jsonPrimitive.content)
+        assertFalse("phone_time" in json(http.read("/v1/execuserve/status", chat).bodyAsText()), "a key without a limit has no such field")
+    }
+
+    @Test
+    fun aShortWaitIsLeftToTheSdkAndALimitedKeyLoadsNothingDirectly() = serve(past = listOf(ran(5 * 60_000 + 500))) { http, engine ->
+        val refused = http.send("/v1/chat/completions", limited, chatBody("alpha"))
+        assertEquals(HttpStatusCode.TooManyRequests, refused.status)
+        assertTrue(refused.headers["Retry-After"]!!.toInt() in 1..60)
+        assertEquals(null, refused.headers["x-should-retry"])
+        // Whatever its permissions say: a direct load holds the phone and is not charged.
+        assertEquals(HttpStatusCode.Forbidden, http.send("/v1/execuserve/models/alpha/load", limited).status)
+        assertEquals(emptyList(), engine.resident())
+        val may = json(http.read("/v1/execuserve/status", limited).bodyAsText())["permissions"]!!.jsonObject
+        assertEquals("false", may["load_unload"]!!.jsonPrimitive.content)
     }
 
     @Test

@@ -16,6 +16,11 @@ data class EngineConfig(
     /** How long the picker may prefer an already-resident model over an older request. */
     val maxAffinityWaitMs: Long = 10_000,
     /**
+     * How long a client with a phone time limit may keep writing once another client waits:
+     * past it the reply ends as `max_tokens` would end it.
+     */
+    val giveWayAfterMs: Long = 60_000,
+    /**
      * Models kept loaded at once, capped by the runtime's safe capacity. Execution remains
      * one at a time: resident models share compute without paying a reload on every switch.
      * ExecuTorch custom thread counts currently limit residency to one.

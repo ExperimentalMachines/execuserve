@@ -108,7 +108,7 @@ internal fun UserTurn(message: ChatMessage) {
  * more, beside the reply's own figures.
  */
 @Composable
-internal fun AssistantTurn(message: ChatMessage, phase: Int?, speaking: Boolean, onReadAloud: () -> Unit) {
+internal fun AssistantTurn(message: ChatMessage, phase: Int?, loadError: String?, speaking: Boolean, onReadAloud: () -> Unit) {
     val context = LocalContext.current
     var more by rememberSaveable(message.id) { mutableStateOf(false) }
     var reporting by rememberSaveable(message.id) { mutableStateOf(false) }
@@ -125,7 +125,7 @@ internal fun AssistantTurn(message: ChatMessage, phase: Int?, speaking: Boolean,
             }
         }
         if (message.running && phase != null) ActivityLine(phase)
-        ReplyNotes(message)
+        ReplyNotes(message, loadError)
         if (!message.running && message.content.isNotEmpty()) {
             MessageActions(
                 speaking = speaking,
@@ -236,12 +236,15 @@ private fun ActivityLine(phase: Int) {
     }
 }
 
-/** A refusal in the server's words, or that the person stopped the reply. */
+/** A refusal in the server's words, or that the person stopped the reply. [loadError] is on screen already, above. */
 @Composable
-private fun ReplyNotes(message: ChatMessage) {
+private fun ReplyNotes(message: ChatMessage, loadError: String?) {
     message.failure?.let { failure ->
         Text(
-            failure.status?.let { stringResource(R.string.chat_http_error, it, failure.message.orEmpty()) } ?: failure.message.orEmpty(),
+            when {
+                loadError != null && loadError in failure.message.orEmpty() -> stringResource(R.string.chat_no_reply)
+                else -> failure.status?.let { stringResource(R.string.chat_http_error, it, failure.message.orEmpty()) } ?: failure.message.orEmpty()
+            },
             Modifier.padding(vertical = 4.dp),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.error,
@@ -295,7 +298,7 @@ private fun Measurements(result: TestResult) {
     val decode = result.decodeTokensPerSecond.takeIf { it > 0 }
     Row(Modifier.padding(end = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
         val rates = when {
-            prefill != null && decode != null -> "\u2068${Format.whole(prefill)}→${Format.whole(decode)}\u2069"
+            prefill != null && decode != null -> "\u2068${Format.count(prefill)}→${Format.count(decode)}\u2069"
             else -> (decode ?: prefill)?.let(Format::rate)
         }
         rates?.let { Text(stringResource(R.string.stat_rate, it), style = MetricStyle, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1) }

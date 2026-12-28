@@ -23,6 +23,7 @@ internal fun refusalError(refusal: Refusal): ApiError {
         // it as its own quota (codex review, 2026-09-30). 429 stays for per-client limits.
         is Refusal.QueueFull -> ApiError.overloaded(message, seconds(refusal.retryAfterMs))
         is Refusal.ClientLimit -> ApiError.rateLimited(message, seconds(refusal.retryAfterMs))
+        is Refusal.OutOfTime -> outOfTime(message, refusal.retryAfterMs)
         is Refusal.UnknownModel -> ApiError.modelNotFound(refusal.requested, refusal.installed)
         is Refusal.Unsupported -> ApiError.unsupported(refusal.param, message)
         is Refusal.Invalid -> ApiError.badRequest(message, refusal.param)
@@ -43,6 +44,13 @@ internal fun failureError(failure: Failure): ApiError = when (failure.kind) {
     FailureKind.CANCELLED -> ApiError(HttpStatus.SERVICE_UNAVAILABLE, "server_error", failure.message, "cancelled")
     FailureKind.CLIENT_GONE, FailureKind.SLOW_CLIENT -> ApiError(HttpStatus.REQUEST_TIMEOUT, "timeout_error", failure.message, "client_disconnected")
     FailureKind.RUNTIME -> ApiError.internal(failure.message)
+    FailureKind.OUT_OF_TIME -> outOfTime(failure.message, failure.retryAfterMs ?: 0)
+}
+
+/** A key past its phone time. A wait longer than a minute is for a person, not for an SDK's retry loop. */
+private fun outOfTime(message: String, retryAfterMs: Long): ApiError {
+    val wait = seconds(retryAfterMs)
+    return ApiError.rateLimited(message, wait, shouldRetry = wait <= LONGEST_RETRY_SECONDS)
 }
 
 internal fun usageOf(result: GenerationResult) = Usage(result.promptTokens, result.completionTokens, result.cachedTokens)
@@ -65,3 +73,4 @@ private fun seconds(ms: Long): Int = ((ms + Units.MS_PER_SECOND - 1) / Units.MS_
 
 private const val QUEUE_RETRY_SECONDS = 5
 private const val THERMAL_RETRY_SECONDS = 60
+private const val LONGEST_RETRY_SECONDS = 60

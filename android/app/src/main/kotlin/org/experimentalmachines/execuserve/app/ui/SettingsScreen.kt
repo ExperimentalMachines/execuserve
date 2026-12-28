@@ -7,6 +7,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -34,8 +36,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import kotlinx.coroutines.delay
 import org.experimentalmachines.execuserve.app.BuildConfig
 import org.experimentalmachines.execuserve.app.R
+import org.experimentalmachines.execuserve.app.text.Format
 import org.experimentalmachines.execuserve.engine.ModelEntry
 import org.experimentalmachines.execuserve.executorch.ExecuTorchRuntime
 import org.experimentalmachines.execuserve.host.CONSOLE_KEY
@@ -94,7 +98,7 @@ fun SettingsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean) 
                 Text(stringResource(R.string.settings_keys), Modifier.padding(top = Dimens.row), style = MaterialTheme.typography.titleSmall)
                 // Warned while either the saved setting or the running server lets keyless apps in.
                 val keyless = current.openLoopback || running?.settings?.openLoopback == true
-                KeysPanel(keys, installed, keyless, model::addKey, model::revokeKey, model::setPermissions)
+                KeysPanel(keys, installed, keyless, model::addKey, model::revokeKey, model::setPermissions, model::timeLeftMs)
                 Expandable(stringResource(R.string.settings_advanced), stringResource(R.string.settings_advanced_summary)) {
                     TextRow(
                         stringResource(R.string.settings_hosts),
@@ -278,6 +282,7 @@ private fun KeysPanel(
     onAdd: (String) -> Unit,
     onRevoke: (String) -> Unit,
     onPermissions: (String, (KeyPermissions) -> KeyPermissions) -> Unit,
+    timeLeftMs: suspend (ApiKey) -> Long?,
 ) {
     // Inside the "API keys" expander already: a second card with the same title said it twice.
     Column(verticalArrangement = Arrangement.spacedBy(Dimens.row)) {
@@ -300,7 +305,7 @@ private fun KeysPanel(
                     if (keys.size > 1) Action(stringResource(R.string.action_revoke), onClick = { onRevoke(key.id) }, destructive = true)
                 },
             )
-            if (editing) PermissionsEditor(key.permissions, installed, openLoopback) { change -> onPermissions(key.id, change) }
+            if (editing) PermissionsEditor(key, installed, openLoopback, timeLeftMs) { change -> onPermissions(key.id, change) }
         }
         var name by remember { mutableStateOf("") }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Dimens.row)) {
@@ -326,9 +331,18 @@ private fun KeySummary(permissions: KeyPermissions, builtIn: Boolean) {
         models.size == 1 -> stringResource(R.string.key_can_chat_one, models.first())
         else -> pluralStringResource(R.plurals.key_can_chat_some, models.size, models.size)
     }
-    Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Dimens.row)) {
+    // Wraps: beside a key's two buttons there is not always room for both on one line.
+    FlowRow(
+        Modifier.padding(top = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(Dimens.row),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(chat, style = MaterialTheme.typography.bodySmall)
-        if (permissions.loadUnload) Pill(stringResource(R.string.key_can_load), LocalTones.current.attention)
+        if (permissions.mayLoadUnload) Pill(stringResource(R.string.key_can_load), LocalTones.current.attention)
+    }
+    permissions.phoneMinutes?.let {
+        Text(pluralStringResource(R.plurals.key_time_summary, it, it), style = MaterialTheme.typography.bodySmall)
     }
     // Chat in this app asks with this key: limiting it limits that screen too.
     if (builtIn) Text(stringResource(R.string.key_built_in), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -342,12 +356,14 @@ private fun KeySummary(permissions: KeyPermissions, builtIn: Boolean) {
  */
 @Composable
 private fun PermissionsEditor(
-    permissions: KeyPermissions,
+    key: ApiKey,
     installed: List<ModelEntry>,
     openLoopback: Boolean,
+    timeLeftMs: suspend (ApiKey) -> Long?,
     onChange: ((KeyPermissions) -> KeyPermissions) -> Unit,
 ) {
-    Column(Modifier.padding(start = Dimens.row)) {
+    val permissions = key.permissions
+    Column(Modifier.padding(start = Dimens.row), verticalArrangement = Arrangement.spacedBy(Dimens.row)) {
         if (openLoopback) {
             // A caller with no key at all may chat with every model, which undoes any limit here.
             Text(stringResource(R.string.key_perm_open_loopback), style = MaterialTheme.typography.bodySmall, color = LocalTones.current.attention.color)
@@ -355,8 +371,26 @@ private fun PermissionsEditor(
         SwitchRow(stringResource(R.string.key_perm_chat), stringResource(R.string.key_perm_chat_note), permissions.chat) { on ->
             onChange { it.copy(chat = on) }
         }
-        SwitchRow(stringResource(R.string.key_perm_load), stringResource(R.string.key_perm_load_note), permissions.loadUnload) { on ->
-            onChange { it.copy(loadUnload = on) }
+        MenuRow(
+            stringResource(R.string.key_time),
+            stringResource(R.string.key_time_note),
+            options = listOf<Pair<Int?, String>>(null to stringResource(R.string.key_time_none)) +
+                PHONE_MINUTES.map { it to pluralStringResource(R.plurals.key_time_minutes, it, it) },
+            selected = permissions.phoneMinutes,
+            onSelect = { minutes -> onChange { it.copy(phoneMinutes = minutes) } },
+        )
+        TimeLeft(key, timeLeftMs)
+        if (permissions.phoneMinutes == null) {
+            SwitchRow(stringResource(R.string.key_perm_load), stringResource(R.string.key_perm_load_note), permissions.loadUnload) { on ->
+                onChange { it.copy(loadUnload = on) }
+            }
+        } else {
+            // A switch that does nothing would be a lie: a limited key may not, whatever is stored.
+            Text(
+                stringResource(R.string.key_perm_load_limited),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         val chosen = permissions.models
         SwitchRow(stringResource(R.string.key_perm_all_models), stringResource(R.string.key_perm_all_models_note), chosen == null) { every ->
@@ -386,8 +420,19 @@ private fun PermissionsEditor(
                 }
             }
         }
-        Text(stringResource(R.string.key_perm_applies), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
+}
+
+/** What the key has left this hour, kept current while it is on screen; nothing without a limit or while stopped. */
+@Composable
+private fun TimeLeft(key: ApiKey, timeLeftMs: suspend (ApiKey) -> Long?) {
+    val left by produceState<Long?>(null, key) {
+        while (true) {
+            value = timeLeftMs(key)
+            delay(TIME_LEFT_EVERY_MS)
+        }
+    }
+    left?.let { Text(stringResource(R.string.key_time_left, Format.span(it.coerceAtLeast(0))), style = MaterialTheme.typography.bodySmall) }
 }
 
 /**
@@ -425,6 +470,10 @@ private fun openAutostart(context: Context) {
     val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri())
     runCatching { context.startActivity(autostart) }.onFailure { context.startActivity(details) }
 }
+
+/** What a key's phone time can be set to, in minutes an hour. */
+private val PHONE_MINUTES = listOf(5, 10, 15, 30)
+private const val TIME_LEFT_EVERY_MS = 2_000L
 
 private const val KEY_HEAD = 6
 private const val KEY_TAIL = 4

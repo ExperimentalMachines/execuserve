@@ -41,6 +41,10 @@ class ExecuTorchRuntime(private val allowMultipleResidents: () -> Boolean = { tr
     // Qualcomm's and MediaTek's runners each add the model's BOS themselves.
     override fun tokenizerAddsBos(files: ModelFiles): Boolean = files.backend == QNN || files.backend == NEUROPILOT
 
+    // The runtime itself reports a broken file as a missing model runner.
+    override fun unusable(files: ModelFiles): String? =
+        if (isProgram(File(files.model))) null else "The model file is damaged or incomplete. Delete the model and download it again."
+
     /**
      * The export's own constants, read through a second, memory-mapped handle: a few
      * milliseconds and no copy of the weights. The LLM wrapper reads the same constants
@@ -99,9 +103,12 @@ class ExecuTorchRuntime(private val allowMultipleResidents: () -> Boolean = { tr
     }
 
     /**
-     * A build whose window's cache cannot fit is refused before it loads: ExecuTorch allocates
-     * the whole cache at load, and a build bigger than about two thirds of the phone pushes
-     * every other app out of memory (Qwen3-0.6B at 32k took 7.55 GB on a 12 GB phone).
+     * Only a build that needs more than all of the phone's memory is refused: it could never be
+     * held. Below that it loads. Android swaps what is not in use and closes other apps to make
+     * room, the app says so beside the model before anyone loads it (ModelMemory.fit), and one
+     * that takes this process down is not loaded again until the person retries it
+     * (NativeCrashGuard). It used to be refused past two thirds of the phone, and past what was
+     * free at that moment, which turned away builds that run.
      */
     private fun refuseIfTooBig(files: ModelFiles, facts: ModelFacts) {
         val model = File(files.model)
@@ -112,18 +119,8 @@ class ExecuTorchRuntime(private val allowMultipleResidents: () -> Boolean = { tr
         if (ModelMemory.fit(need, total, Long.MAX_VALUE) == ModelMemory.Fit.WONT_FIT) {
             throw RuntimeFailure(
                 "This build needs about ${gb(need)} of memory once loaded (its ${facts.contextLength}-token window is " +
-                    "reserved at load), more than this phone can spare (${gb(ModelMemory.usableBytes(total))}). " +
+                    "reserved at load), more than this phone has (${gb(total)}). " +
                     "Use the same model with a smaller window.",
-            )
-        }
-        // And what is free now, after the engine made room: a model that fits the phone may
-        // still not fit beside what other apps hold, and loading it anyway gets something
-        // killed, possibly the app calling this one (codex review).
-        val available = availableMemory() ?: return
-        if (need > available) {
-            throw RuntimeFailure(
-                "This build needs about ${gb(need)} of memory once loaded, and ${gb(available)} is free now. " +
-                    "Close other apps or unload other models, then try again.",
             )
         }
     }
@@ -147,11 +144,7 @@ class ExecuTorchRuntime(private val allowMultipleResidents: () -> Boolean = { tr
     @Volatile override var threads: Int = 0
 
     /** Read back from ExecuTorch's own log, the line it writes whenever the pool is resized. */
-    override fun activeThreads(): Int? = runCatching {
-        Module.readLogBufferStatic()?.asList()?.asReversed()?.firstNotNullOfOrNull { line ->
-            POOL_RESIZE.find(line)?.groupValues?.get(1)?.toIntOrNull()
-        }
-    }.getOrNull()
+    override fun activeThreads(): Int? = runtimeLog().map { it.text }.lastMatch(POOL_RESIZE)?.toIntOrNull()
 
     companion object {
         // ExecuTorch's pool belongs to the process, not one Engine or runtime adapter.
@@ -203,6 +196,7 @@ private class ExecuTorchSession(
     private val reopenOnReset: Boolean = isLfm2(family ?: File(files.model).name) && facts.stateResetAtZero != true
 
     private fun openModule(): LlmModule = synchronized(poolLock) {
+        val startedAt = System.currentTimeMillis()
         try {
             if (qnn) QnnSupport.prepare(family)
             // Each generation supplies its own temperature; the constructor needs one too.
@@ -224,10 +218,11 @@ private class ExecuTorchSession(
             gpuRefusal(failure)?.let { throw it }
             npuRefusal(failure)?.let { throw it }
             // Link failures are Errors, not Exceptions; surface them as model load failures. The
-            // runner's own reasons go only to ExecuTorch's log buffer ("Failed to load model
-            // runner" says nothing), so its last lines come with the error.
-            val log = recentRuntimeLog()
-            throw RuntimeFailure("ExecuTorch could not open ${File(files.model).name}: $detail" + log.let { if (it.isEmpty()) "" else "\n$it" }, failure)
+            // runner's own reason is only in ExecuTorch's log ("Failed to load model runner" says
+            // nothing). The first error of this load is the cause and the rest follow from it.
+            // One line: it is shown on screens and sent to clients, and Android's log has the rest.
+            val reason = runtimeErrors(startedAt).firstOrNull { it.isNotBlank() } ?: detail.lineSequence().first()
+            throw RuntimeFailure("ExecuTorch could not load it: ${reason.trim().take(REASON_CHARS)}", failure)
         }
     }
 
@@ -260,21 +255,39 @@ private class ExecuTorchSession(
 
     override fun prefill(text: String) {
         hasRun = true
+        val startedAt = System.currentTimeMillis()
         try {
             NativeCrashGuard.around(guardId) { module.prefillPrompt(text) }
         } catch (failure: Throwable) {
-            throw gpuRefusal(failure) ?: npuRefusal(failure) ?: failure.asOverflow()
+            throw gpuRefusal(failure) ?: npuRefusal(failure) ?: failure.asOverflow(startedAt)
                 ?: RuntimeFailure("ExecuTorch could not prefill: ${failure.message}", failure)
         }
     }
 
+    /** The prompt tokens the last [generate] counted, to know its line in the log by. */
+    private var lastPromptTokens = 0
+
+    /**
+     * The generic runner's position after a prompt, from the line it logs once it has read it:
+     * the Java API returns neither this nor what `prefillPrompt` consumed. Qualcomm's runner
+     * logs no such line.
+     */
+    override val promptEnd: Int?
+        get() {
+            if (qnn || lastPromptTokens == 0) return null
+            return runtimeLog().map { it.text }.lastMatch(Regex("given pos_ (\\d+), num_prompt_tokens $lastPromptTokens,"))?.toIntOrNull()
+        }
+
     override fun generate(text: String, temperature: Float, onToken: (String) -> Unit): RuntimeOutcome {
         hasRun = true
+        lastPromptTokens = 0
+        val startedAt = System.currentTimeMillis()
         var reported: String? = null
         var error: String? = null
         val config = LlmGenerationConfig.create()
             // Set per call: the AAR otherwise defaults each call to 0.8 (the module's own from 1.6.0).
-            .temperature(temperature)
+            // The runner fails outright above 1 (text_llm_runner.cpp, 1.6.0); OpenAI's API goes to 2.
+            .temperature(temperature.coerceAtMost(MAX_TEMPERATURE))
             // Echo would replay the prompt through the callback as if the model wrote it.
             .echo(false)
             // Applied per call, and would otherwise append an EOS to every suffix fed in,
@@ -290,7 +303,9 @@ private class ExecuTorchSession(
                     text,
                     config,
                     object : LlmCallback {
-                        override fun onResult(result: String) = onToken(result)
+                        override fun onResult(result: String) {
+                            onToken(result)
+                        }
 
                         override fun onStats(stats: String) {
                             reported = stats
@@ -303,14 +318,14 @@ private class ExecuTorchSession(
                 )
             }
         } catch (failure: Throwable) {
-            throw gpuRefusal(failure) ?: npuRefusal(failure) ?: failure.asOverflow()
+            throw gpuRefusal(failure) ?: npuRefusal(failure) ?: failure.asOverflow(startedAt)
                 ?: RuntimeFailure("ExecuTorch failed while generating: ${failure.message}", failure)
         }
         error?.let { message ->
             val failure = RuntimeFailure(message)
-            throw gpuRefusal(failure) ?: npuRefusal(failure) ?: failure.asOverflow() ?: failure
+            throw gpuRefusal(failure) ?: npuRefusal(failure) ?: failure.asOverflow(startedAt) ?: failure
         }
-        return outcomeFrom(reported)
+        return outcomeFrom(reported).also { lastPromptTokens = it.promptTokens }
     }
 
     override fun reset() {
@@ -338,14 +353,15 @@ private class ExecuTorchSession(
         }
     }
 
-    /** The one failure a full window produces, whichever call it lands in. */
-    private fun Throwable.asOverflow(): ContextOverflow? {
-        val text = message.orEmpty()
-        // The runner's own two diagnostics only (text_llm_runner.cpp: the conversation so far,
-        // and a single prompt, past the window). The wrapper appends recent runtime log lines
-        // to its messages, and those mention max_context_len in passing, so the name alone
-        // would turn an unrelated failure into a full window (codex QA).
-        if ("Max seq length exceeded" !in text && "Prompt exceeds KV cache capacity" !in text) return null
+    /** The one failure a full window produces, whichever call, begun at [startedAt], it lands in. */
+    private fun Throwable.asOverflow(startedAt: Long): ContextOverflow? {
+        // The reason is in the runtime's log, not in the exception. Only the three lines that say
+        // so: the runner's two (text_llm_runner.cpp) and the cache's own (op_update_cache.cpp),
+        // which is all an export with a shorter prefill than window gives. The log mentions
+        // max_context_len in passing too, so that name alone would turn an unrelated failure
+        // into a full window (codex QA).
+        val text = message.orEmpty() + runtimeErrors(startedAt).joinToString("\n")
+        if (WINDOW_FULL.none { it in text }) return null
         return ContextOverflow("The prompt does not fit ${File(files.model).name}'s exported window of ${facts.contextLength ?: "unknown"} tokens.")
     }
 
@@ -362,7 +378,9 @@ private class ExecuTorchSession(
         val complete = start > 0 && promptEval > 0
         return RuntimeOutcome(
             promptTokens = stats.longField("prompt_tokens").toInt(),
-            generatedTokens = stats.longField("generated_tokens").toInt(),
+            // The generic runner counts what its loop wrote, after the first token the prompt
+            // gave (text_llm_runner.cpp). Qualcomm's count is not verified, so not used.
+            generatedTokens = if (qnn) 0 else stats.longField("generated_tokens").toInt() + 1,
             prefillMs = if (complete) (promptEval - start).coerceAtLeast(0) else 0,
             decodeMs = if (complete && end > 0) (end - promptEval).coerceAtLeast(0) else 0,
         )
@@ -372,15 +390,56 @@ private class ExecuTorchSession(
 }
 
 /** ExecuTorch's last few log lines, newest last, for an error that would otherwise say nothing. */
-private fun recentRuntimeLog(lines: Int = 12): String = runCatching {
-    Module.readLogBufferStatic()?.takeLast(lines)?.joinToString("\n").orEmpty()
-}.getOrDefault("")
+/**
+ * ExecuTorch's latest log lines, oldest first, from Android's log: its Java API keeps the last
+ * 16 as well, but in our 1.6.0 build that buffer stays empty (found 2026-12-28, when thread
+ * counts and the reasons for failed loads had gone missing with it). An app that holds no log
+ * permission gets only its own lines there and Android asks the person nothing. It starts a
+ * process, 10 to 40 ms: never for every token.
+ *
+ * shortcut: a phone whose maker turns app logs off falls back to estimates and bare errors;
+ * build the runtime with its log buffer connected to end both.
+ */
+private fun runtimeLog(): List<LogLine> = runCatching {
+    val logcat = ProcessBuilder("logcat", "-d", "-v", "epoch", "--pid=${android.os.Process.myPid()}", "-t", "$LOG_LINES", "-s", "ExecuTorch").start()
+    logcat.inputStream.bufferedReader().use { it.readLines() }.also { logcat.destroy() }.mapNotNull(LogLine::parse)
+}.getOrDefault(emptyList())
+
+/** What the runtime reported as errors since [startedAt]: never an earlier request's lines. */
+private fun runtimeErrors(startedAt: Long): List<String> = runtimeLog().filter { it.error && it.atMs >= startedAt }.map { it.text }
+
+/** One line of ExecuTorch's log. */
+internal data class LogLine(val atMs: Long, val error: Boolean, val text: String) {
+    companion object {
+        private val EPOCH = Regex("""^\s*(?<at>\d+\.\d{3})\s+\d+\s+\d+\s+(?<level>[A-Z])\s+ExecuTorch\s*: ?(?<text>.*)$""")
+
+        /** Reads `1798466749.453  7863  7932 E ExecuTorch: KernelCall failed`, or null for logcat's own headings. */
+        fun parse(line: String): LogLine? = EPOCH.find(line)?.groups?.let { found ->
+            LogLine(found["at"]!!.value.replace(".", "").toLong(), found["level"]!!.value in "EF", found["text"]!!.value)
+        }
+    }
+}
+
+/** Whether [file] is an ExecuTorch program: a FlatBuffer whose file identifier, bytes 4 to 8, begins with ET. */
+internal fun isProgram(file: File): Boolean = runCatching {
+    file.inputStream().use { input -> ByteArray(IDENTIFIER_END).also { check(input.read(it) == IDENTIFIER_END) } }
+}.getOrNull()?.decodeToString(IDENTIFIER_START, IDENTIFIER_START + 2) == "ET"
+
+private fun List<String>.lastMatch(pattern: Regex): String? = asReversed().firstNotNullOfOrNull { pattern.find(it)?.groupValues?.get(1) }
 
 /** The install backend whose files Qualcomm's own LLM runner opens. */
 internal const val QNN = "qnn"
 
 /** The install backend whose NPU chunks MediaTek's runner prefills, decoding on the CPU build. */
 internal const val NEUROPILOT = "mtk"
+
+/** How much of this app's log to look through for the runtime's lines, and how much of a reason to show. */
+private const val LOG_LINES = 400
+private const val REASON_CHARS = 200
+private const val IDENTIFIER_START = 4
+private const val IDENTIFIER_END = 8
+private val WINDOW_FULL = listOf("Max seq length exceeded", "Prompt exceeds KV cache capacity", "max seq length supported by cache")
+private const val MAX_TEMPERATURE = 1f
 
 /** The JNI layer's model type for Qualcomm's static LLM runner (jni_layer_llama.cpp); the Java API names no constant for it. */
 private const val MODEL_TYPE_QNN = 4
