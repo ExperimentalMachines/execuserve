@@ -6,7 +6,8 @@ package org.experimentalmachines.execuserve.engine
  * @property id the name clients send, e.g. `qwen3-1.7b-8da4w-gptq-2k`.
  * @property family the chat-template family (`qwen3`, `lfm2.5`, ...), or null to read it from
  * the file name. Chat requests need one; raw completions do not.
- * @property aliases shorter names that resolve here when no other model claims them.
+ * @property aliases shorter names that resolve here when no other model claims them, the
+ * closest first: a model's first alias outranks the same name further down another's list.
  */
 data class ModelEntry(
     val id: String,
@@ -34,7 +35,8 @@ interface ModelSource {
 
     /**
      * The model a client means by [name]: an exact id, else an alias that exactly one
-     * installed model carries. Null when nothing or more than one thing matches.
+     * installed model carries, counting first aliases before the rest. Null when nothing or
+     * more than one thing matches.
      */
     fun resolve(name: String): ModelEntry? {
         val models = all()
@@ -42,7 +44,7 @@ interface ModelSource {
         val wanted = name.lowercase().removeSuffix(".pte")
         models.firstOrNull { it.id.equals(wanted, ignoreCase = true) }?.let { return it }
         val claimed = models.filter { model -> model.aliases.any { it.equals(wanted, ignoreCase = true) } }
-        return claimed.singleOrNull()
+        return claimed.filter { it.aliases.first().equals(wanted, ignoreCase = true) }.ifEmpty { claimed }.singleOrNull()
     }
 }
 

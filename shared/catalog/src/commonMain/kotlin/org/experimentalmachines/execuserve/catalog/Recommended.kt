@@ -3,9 +3,9 @@ package org.experimentalmachines.execuserve.catalog
 /**
  * The builds to start with, first on the Library before the whole catalog: each a CPU
  * (XNNPACK) build, which runs on any phone, at the window that suits the model. All four keep
- * the KV cache in 8 bits, which holds less memory and writes faster the fuller the window. Qwen3
- * 1.7B is the one of them whose 8-bit file strayed further from the original model than our
- * limit; it is here by the maintainer's choice (2026-12-29).
+ * the KV cache in 8 bits, which takes less memory and slows down less as the window fills.
+ * Qwen3 1.7B is the one of them whose 8-bit file strayed further from the original model than
+ * our limit; it is here by the maintainer's choice (2026-12-29).
  * Measured: https://experimentalmachines.org/experiments/kv-cache-apps/
  */
 object Recommended {

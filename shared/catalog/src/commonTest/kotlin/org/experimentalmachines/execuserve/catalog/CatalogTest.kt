@@ -24,6 +24,8 @@ class CatalogTest {
         assertEquals(setOf("qwen3-1.7b"), ModelIds.aliasesFor(id))
         assertEquals(setOf("lfm2.5-1.2b-instruct"), ModelIds.aliasesFor("lfm2.5-1.2b-instruct-8da4w-gptq-32k"))
         assertTrue(ModelIds.aliasesFor("custom-model").isEmpty())
+        // A cache-width tag is kept in the first alias and dropped in the second.
+        assertEquals(listOf("qwen3-1.7b-q8kv", "qwen3-1.7b"), ModelIds.aliasesFor("qwen3-1.7b-q8kv-8da4w-gptq-4k").toList())
     }
 
     private val repo = HfRepo(
