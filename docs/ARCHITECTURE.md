@@ -485,7 +485,10 @@ roadmap. The system `DownloadManager` was the first choice and was dropped becau
 
 Ids: the folder name is the id (`qwen3-1.7b-8da4w-gptq-2k`). A shorter alias
 (`qwen3-1.7b`) resolves when exactly one installed model matches it, so
-`execuserve --model qwen3-1.7b` does what it says.
+`execuserve --model qwen3-1.7b` does what it says. A build named for its KV cache
+(`qwen3-1.7b-q8kv-8da4w-gptq-4k`) answers to `qwen3-1.7b-q8kv` first, and to `qwen3-1.7b`
+only while no build without the tag is installed, so adding one never takes the name from
+the model a client already uses.
 
 ### GPU exports
 

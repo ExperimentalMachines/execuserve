@@ -41,9 +41,16 @@ object ModelIds {
         .trim('-', '.')
         .ifEmpty { "model" }
 
+    // The width of the KV cache, which some exports state before their quantization.
+    private val CACHE_TAG = Regex("-(q8kv|f32kv|f16kv)$")
+
+    /**
+     * Shorter names for [id], the closest first: `qwen3-1.7b-q8kv-8da4w-gptq-4k` answers to
+     * `qwen3-1.7b-q8kv`, and to `qwen3-1.7b` when no build without the tag is installed.
+     */
     fun aliasesFor(id: String): Set<String> {
         val base = QUANT_START.find(id)?.let { id.substring(0, it.range.first) }
-        return setOfNotNull(base?.takeIf { it.isNotEmpty() && it != id })
+        return setOfNotNull(base, base?.replace(CACHE_TAG, "")).filterTo(mutableSetOf()) { it.isNotEmpty() }
     }
 }
 
