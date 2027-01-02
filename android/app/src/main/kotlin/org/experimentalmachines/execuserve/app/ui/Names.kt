@@ -25,6 +25,7 @@ import org.experimentalmachines.execuserve.engine.ModelEntry
 internal fun buildWords(name: BuildName, window: Int? = name.window, backend: String? = name.backend): String = listOfNotNull(
     if (backend == null || backend == HfCatalog.BACKEND) null else shortProcessor(backend),
     window?.let { stringResource(R.string.host_model_context, Format.window(it)) },
+    if (name.shared) stringResource(R.string.build_shared) else null,
     name.eightBitCache?.let { stringResource(if (it) R.string.build_cache_8 else R.string.build_cache_32) },
     name.rest,
 ).joinToString(" · ")

@@ -120,6 +120,7 @@ object ModelMemory {
         return when {
             npu != null -> NpuMemory.needBytes(npu.runnerOptions, entry.sizeBytes)
             entry.backend == QNN_BACKEND -> null
+            isShared(entry.id) -> sharedBytes(entry.sizeBytes)
             else -> {
                 // The shape comes from the source model when there is one, but the cache width is a property
                 // of the build, and only the build's own id carries its tag: a source of "meta-llama/Llama-3.2-1B"
@@ -132,6 +133,15 @@ object ModelMemory {
             }
         }
     }
+
+    /** A shared build of [fileBytes]: its conversations take memory as they grow, from what the models leave; only the least is counted at load. */
+    fun sharedBytes(fileBytes: Long): Long = fileBytes + RUNTIME_BYTES + LEAST_PAGES
+
+    /** Whether a build named [id] keeps no conversation of its own (`…-shared-…`, see [SharedSession]). */
+    fun isShared(id: String): Boolean = Regex("(^|[-_])shared(?=[-_.]|$)", RegexOption.IGNORE_CASE).containsMatchIn(id)
+
+    /** Memory for conversations there always is, however large the models: a server without it could answer nobody. */
+    const val LEAST_PAGES = 128L * 1024 * 1024
 
     private const val QNN_BACKEND = "qnn"
 

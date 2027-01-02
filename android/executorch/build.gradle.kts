@@ -16,6 +16,8 @@ android {
 
 dependencies {
     api(project(":shared:engine"))
+    // Many conversations in one step; its library is src/main/cpp, built by tools/executorch.
+    api(project(":jvm:shared-step"))
     // XNNPACK (CPU), Vulkan (GPU) and QNN (Qualcomm NPU) in one runtime, built by tools/executorch.
     implementation(libs.executorch.android)
     // The HTP drivers the QNN delegate loads at run time.

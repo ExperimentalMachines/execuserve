@@ -19,6 +19,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import org.experimentalmachines.execuserve.prompt.ChatMessage
 import org.experimentalmachines.execuserve.prompt.ChatRole
 import org.experimentalmachines.execuserve.prompt.HistoryText
@@ -34,12 +35,12 @@ import kotlin.time.ExperimentalTime
 /**
  * The server's scheduler and the only caller of any runtime.
  *
- * **One compute lane.** Every call into every [LlmSession] (load, prefill, generate, reset,
- * close) happens in one coroutine on [lane], which production code backs with a single
- * thread. Several models may stay resident, but requests share the compute lane. XNNPACK
- * already parallelizes each sequence, and the Android binding uses a process-wide pool;
- * independent concurrent generation needs separate backend validation. Serializing here
- * removes races on native sessions and cache records without reloading between models.
+ * **One compute lane, many requests in it.** Every call into every [ModelSession] happens in
+ * one coroutine on [lane], which production code backs with a single thread: one step already
+ * uses every core, so requests are served together by computing them in the same step
+ * ([SharedBatch]), never by competing threads. New requests join between steps. Several models
+ * may be in memory; their steps alternate. A model that can hold only one conversation
+ * ([LlmSession]) has the lane to itself for a whole reply, once the others are done.
  *
  * **Everything else is off the lane and never blocks it:** admission ([submit]) and the
  * reaper that expires queued jobs, enforces deadlines and notices a wedged native call.
@@ -81,6 +82,9 @@ class Engine(
     private val lock = Mutex()
     private val queue = ArrayList<Item>()
     private val perClient = HashMap<String, Int>()
+
+    /** How many characters each client's requests hold until they are done. */
+    private val promptChars = HashMap<String, Long>()
     private val phoneTime = PhoneTime(pastRuns)
 
     /** When each client last had a turn, as a count of turns; see [pickLocked]. */
@@ -95,7 +99,24 @@ class Engine(
     private val broken = HashMap<String, String>()
 
     // Written on the lane, read anywhere.
+
+    /** Which models serve many, as far as they were ever opened. */
+    @Volatile private var shares: Map<String, Boolean> = emptyMap()
+
+    /** The job that has the lane to itself. */
     @Volatile private var current: Job? = null
+
+    /** The jobs that share it, those still waiting for a place included, and how many have one. */
+    @Volatile private var together: List<Job> = emptyList()
+
+    @Volatile private var placedBy: Map<String, Int> = emptyMap()
+
+    private val placed: Int get() = placedBy.values.sum()
+
+    /** When the step being computed began, or zero. */
+    @Volatile private var stepSince = 0L
+
+    private val live: List<Job> get() = together + listOfNotNull(current)
 
     @Volatile private var wedged = false
 
@@ -105,7 +126,8 @@ class Engine(
     /** Windows of models that have been opened, for the length check at admission. */
     @Volatile private var knownWindows: Map<String, Int> = emptyMap()
 
-    @Volatile private var meanJobMs = 5_000.0
+    /** What a request took of the phone's time lately; zero until one has finished, when nothing is refused for a guess. */
+    @Volatile private var meanJobMs = 0.0
 
     /**
      * The reply ledger, per model: for each recent reply this server produced, the exact
@@ -193,6 +215,42 @@ class Engine(
         return "This key has used its phone time (${hourlyMs / Units.MS_PER_MINUTE} minutes an hour). Try again in $wait."
     }
 
+    private fun requireValid(request: GenerationRequest) {
+        request.maxTokens?.let { if (it <= 0) throw Refusal.Invalid("max_tokens must be positive", "max_tokens") }
+        request.temperature?.let {
+            if (it < 0f || it > 2f) throw Refusal.Invalid("temperature must be between 0 and 2", "temperature")
+        }
+    }
+
+    /**
+     * Refuses a request that would only time out in the queue, for a model that serves one after
+     * the other. One that serves many takes in who comes, and how long those before it take says
+     * little of when this one begins. Places go round the keys, so of
+     * each other key only as many waiting requests come before it as its own key already has,
+     * and one more. What they take of the phone's time adds up, however many are served at once.
+     */
+    private fun refuseLongWaitLocked(clientId: String, mine: Int) {
+        val places = placedBy
+        val behindOwn = mine - (places[clientId] ?: 0) + 1
+        val ahead = perClient.entries.sumOf { (id, live) -> (live - (places[id] ?: 0)).coerceIn(0, behindOwn.coerceAtLeast(1)) }
+        val wait = (ahead * meanJobMs).toLong()
+        val over = wait - config.queueTimeoutMs
+        if (over <= 0) return
+        throw Refusal.QueueFull(
+            "The phone is busy: this request would wait about ${wait / Units.MS_PER_SECOND} s. Retry later.",
+            over.coerceIn(MIN_RETRY_MS, MAX_RETRY_MS),
+        )
+    }
+
+    /** Counts [prompt] among the text that [clientId]'s requests hold, unless that would be more than is then left for the others. */
+    private fun holdTextLocked(clientId: String, prompt: PreparedPrompt, retryAfterMs: Long) {
+        val mine = (promptChars[clientId] ?: 0) + prompt.chars
+        if (mine > config.maxPromptChars - promptChars.values.sum() - prompt.chars) {
+            throw Refusal.ClientLimit("The requests that wait or are served hold too much text to take this one in. Retry shortly.", retryAfterMs)
+        }
+        promptChars[clientId] = mine
+    }
+
     private inline fun <T> counted(admission: () -> T): T {
         try {
             return admission()
@@ -209,10 +267,7 @@ class Engine(
         _status.value.broken[entry.id]?.let { reason ->
             throw Refusal.Unavailable("'${entry.id}' failed to load: $reason")
         }
-        request.maxTokens?.let { if (it <= 0) throw Refusal.Invalid("max_tokens must be positive", "max_tokens") }
-        request.temperature?.let {
-            if (it < 0f || it > 2f) throw Refusal.Invalid("temperature must be between 0 and 2", "temperature")
-        }
+        requireValid(request)
         val prompt = prepare(entry, request)
         refusalFor(environment.value, cfg)?.let { throw it }
 
@@ -220,7 +275,7 @@ class Engine(
             if (stopping) throw Refusal.Unavailable("The server is stopping.")
             if (entry.id in retiring) throw Refusal.UnknownModel(request.model, models.all().map { it.id } - retiring)
             requireTimeLocked(request.client)
-            val waiting = queue.count { it is Item.Generate }
+            val waiting = perClient.values.sum() - placed - (if (current != null) 1 else 0)
             if (waiting >= cfg.maxQueued) {
                 throw Refusal.QueueFull(
                     "The queue is full ($waiting waiting). Retry shortly.",
@@ -228,12 +283,20 @@ class Engine(
                 )
             }
             val mine = perClient[request.client.id] ?: 0
+            if (!sharesSteps(entry)) refuseLongWaitLocked(request.client.id, mine)
             if (mine >= cfg.maxPerClient) {
                 throw Refusal.ClientLimit(
                     "This client already has $mine requests waiting or running (limit ${cfg.maxPerClient}).",
                     retryAfterMs(waiting),
                 )
             }
+            // What is left of the queue is for the others too. Each busy client may have half of
+            // what those before it left: it takes eight of them to fill a queue of 256, not two.
+            val waits = mine - (placedBy[request.client.id] ?: 0) - (if (current?.request?.client?.id == request.client.id) 1 else 0)
+            if (waits > cfg.maxQueued - waiting) {
+                throw Refusal.ClientLimit("This client already has $waits requests waiting, and the rest of the queue is for others.", retryAfterMs(waiting))
+            }
+            holdTextLocked(request.client.id, prompt, retryAfterMs(waiting))
             val created = Job(newId(), request, entry, prompt, clock(), cfg.eventBuffer)
             queue += Item.Generate(created)
             perClient[request.client.id] = mine + 1
@@ -280,7 +343,7 @@ class Engine(
             retiring = retiring + entry.id
             queue.forEach { if (it is Item.Generate && it.job.model.id == entry.id) it.job.cancel(FailureKind.CANCELLED) }
         }
-        current?.takeIf { it.model.id == entry.id }?.cancel(FailureKind.CANCELLED)
+        live.forEach { if (it.model.id == entry.id) it.cancel(FailureKind.CANCELLED) }
         wake.trySend(Unit)
         command(Action.Retire(entry.id))
     }
@@ -340,7 +403,7 @@ class Engine(
 
     /** Cancels one job by id, queued or running. */
     suspend fun cancel(jobId: String) {
-        current?.takeIf { it.id == jobId }?.cancel(FailureKind.CANCELLED)
+        live.firstOrNull { it.id == jobId }?.cancel(FailureKind.CANCELLED)
         lock.withLock {
             queue.forEach { if (it is Item.Generate && it.job.id == jobId) it.job.cancel(FailureKind.CANCELLED) }
         }
@@ -357,6 +420,7 @@ class Engine(
             queue.toList().also {
                 queue.clear()
                 perClient.clear()
+                promptChars.clear()
                 publishQueueLocked()
             }
         }
@@ -369,8 +433,8 @@ class Engine(
         }
         _status.update { it.copy(admission = Admission.STOPPED) }
         val until = clock() + graceMs
-        while (current != null && clock() < until) delay(POLL_MS)
-        current?.cancel(FailureKind.SHUTTING_DOWN)
+        while (live.isNotEmpty() && clock() < until) delay(POLL_MS)
+        live.forEach { it.cancel(FailureKind.SHUTTING_DOWN) }
         withTimeoutOrNull(config.wedgeGraceMs) {
             withContext(lane) {
                 residents.values.toList().forEach(::evict)
@@ -378,7 +442,7 @@ class Engine(
             }
         }
         workers.forEach { it.cancel() }
-        _status.update { it.copy(lane = LaneState.STOPPED, admission = Admission.STOPPED, running = null) }
+        _status.update { it.copy(lane = LaneState.STOPPED, admission = Admission.STOPPED, jobs = emptyList()) }
     }
 
     // ------------------------------------------------------------------------------------
@@ -501,10 +565,19 @@ class Engine(
         val key = HistoryText.of(content, calls, template)
         val entry = key to LedgerEntry(opener + raw, reasoned)
         val kept = ledgers[ledgerKey].orEmpty().filter { it.first != key }
-        // The most recently used buckets only: one per model and key, and keys and models
-        // come and go, so the map itself is bounded too (codex review).
-        val updated = (ledgers - ledgerKey) + (ledgerKey to (listOf(entry) + kept).take(LEDGER_SIZE))
-        ledgers = if (updated.size > MAX_LEDGERS) updated.entries.drop(updated.size - MAX_LEDGERS).associate { it.toPair() } else updated
+
+        // Bounded by how much text it is, for each key and in all, the most recently used staying:
+        // keys and models come and go (codex review). Sixteen replies a key and 32 keys were
+        // enough while the runtime held one conversation. With many, each one forgotten is read
+        // again at the next turn.
+        fun size(reply: Pair<String, LedgerEntry>) = (reply.first.length + reply.second.stored.length).toLong()
+
+        var ofKey = 0L
+        val replies = (listOf(entry) + kept).takeWhile { reply -> (ofKey + size(reply) <= KEY_LEDGER_CHARS).also { ofKey += size(reply) } }
+        var inAll = 0L
+        ledgers = ((ledgers - ledgerKey) + (ledgerKey to replies)).entries.reversed()
+            .takeWhile { bucket -> bucket.value.sumOf(::size).let { (inAll + it <= LEDGER_CHARS).also { _ -> inAll += it } } }
+            .reversed().associate { it.toPair() }
     }
 
     // ------------------------------------------------------------------------------------
@@ -512,41 +585,115 @@ class Engine(
     // ------------------------------------------------------------------------------------
 
     private suspend fun laneLoop() {
+        // How long new requests have been taken in since the last step: their text is turned into tokens here.
+        var takingInMs = 0L
         while (true) {
-            val item = next()
-            // Nothing a model does may end the lane: a surprise here fails one job, and the
-            // next one runs.
-            try {
-                when (item) {
-                    is Item.Generate -> runJob(item.job)
-                    is Item.Command -> runCommand(item)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (surprise: Throwable) {
-                if (item is Item.Generate) {
-                    fail(item.job, FailureKind.RUNTIME, surprise.message ?: surprise::class.simpleName ?: "error")
-                }
+            val item = if (serving && !resting && takingInMs >= config.writeStepMs / TAKING_IN_PART) null else next()
+            val began = clock()
+            if (!resting) restingSince = 0
+            when {
+                item != null -> run(item)
+                resting -> rest()
+                serving -> step()
+                else -> wake.receive()
+            }
+            takingInMs = if (item != null) takingInMs + (clock() - began).coerceAtLeast(0) else 0
+            chargeShared()
+            // Lets [stop] in, which closes the models on this same lane.
+            yield()
+        }
+    }
+
+    /** Nothing a model does may end the lane: a surprise here fails one job, and the next one runs. */
+    private suspend fun run(item: Item) {
+        try {
+            when (item) {
+                is Item.Generate -> runJob(item)
+                is Item.Command -> runCommand(item)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (surprise: Throwable) {
+            if (item is Item.Generate) {
+                fail(item.job, FailureKind.RUNTIME, surprise.message ?: surprise::class.simpleName ?: "error")
             }
         }
     }
 
-    private suspend fun next(): Item {
-        while (true) {
-            val picked = lock.withLock {
-                purgeLocked(clock())
-                pickLocked(clock())?.also {
-                    queue.remove(it)
-                    if (it is Item.Generate) {
-                        current = it.job
-                        lastTurn[it.job.request.client.id] = ++turns
-                    }
-                    publishQueueLocked()
-                }
-            }
-            if (picked != null) return picked
-            wake.receive()
+    /** Charges the keys for the steps since the last time, about once a second and whenever a request has ended. */
+    private suspend fun chargeShared() {
+        val now = clock()
+        if (ended.isEmpty() && now - chargedAt < CHARGE_EVERY_MS) return
+        chargedAt = now
+        val batches = residents.values.mapNotNull { it.batch }
+        lock.withLock {
+            // Whole milliseconds; the rest of one is for the next time.
+            due.forEach { (client, ms) -> phoneTime.charge(client.id, now, ms.toLong(), shared = true) }
+            due.entries.forEach { it.setValue(it.value % 1) }
+            due.keys.forEach { client -> client.hourlyMs?.let { refuseSpentLocked(client, it, now) } }
+            publishQueueLocked()
         }
+        due.keys.retainAll(batches.flatMap { batch -> batch.sequences.map { it.job.request.client } }.toSet())
+        ended.toList().forEach { release(it, it.phoneMs ?: 0, shared = true) }
+        ended.clear()
+    }
+
+    private var chargedAt = 0L
+
+    /** What each key had of the phone's time and was not yet charged for. */
+    private val due = HashMap<ClientId, Double>()
+
+    /** What the keys with a limit had left when it was last worked out. Only on the lane. */
+    private val leftMs = HashMap<String, Long>()
+
+    /** Whether the phone is too hot to compute anything. */
+    private val resting: Boolean get() = environment.value.thermal >= config.restAt
+
+    /** Since when the phone rests, or zero. */
+    private var restingSince = 0L
+
+    /** Waits for the phone to cool. Those whose client left end all the same, and everyone once it took as long as a request may. */
+    private suspend fun rest() {
+        val now = clock()
+        if (restingSince == 0L) restingSince = now
+        if (now - restingSince >= config.requestTimeoutMs) together.forEach { it.cancel(FailureKind.OVERHEATED) }
+        residents.values.forEach { it.batch?.clean() }
+        publishTogether()
+        withTimeoutOrNull(REST_MS) { wake.receive() }
+    }
+
+    /** Whether requests are being served together now. */
+    private val serving: Boolean get() = residents.values.any { it.busy }
+
+    /** What to do before the next step, or null for nothing. */
+    private suspend fun next(): Item? = lock.withLock {
+        val now = clock()
+        purgeLocked(now)
+        pickLocked(now)?.also {
+            queue.remove(it)
+            if (it is Item.Generate) lastTurn[it.job.request.client.id] = ++turns
+            publishQueueLocked()
+        }
+    }
+
+    /** One step of every model that serves someone. */
+    private fun step() {
+        if (clock() - budgetedAt >= SPARE_EVERY_MS) makeWay()
+        for (resident in residents.values.toList()) {
+            val batch = resident.batch?.takeUnless { it.isEmpty } ?: continue
+            stepSince = clock()
+            try {
+                batch.step()
+            } catch (failure: Throwable) {
+                // A step that failed leaves state nobody can vouch for: reopen the model.
+                batch.abandon(failure.message ?: "The runtime failed.")
+                evict(resident)
+            } finally {
+                stepSince = 0
+            }
+            resident.lastUsedMs = clock()
+        }
+        publishTogether()
     }
 
     /**
@@ -559,15 +706,66 @@ class Engine(
      */
     private fun pickLocked(now: Long): Item? {
         val head = queue.firstOrNull() ?: return null
+        if (resting && head !is Item.Command) return null
+        if (serving) return pickBesideLocked(head, now)
         if (head is Item.Command) return head
-        // A stable sort: a client's own requests, and clients that have had no turn, stay in arrival order.
-        val order = queue.filterIsInstance<Item.Generate>().sortedBy { lastTurn[it.job.request.client.id] ?: 0 }
+        val order = inTurns()
         val next = order.first()
         if (now - next.job.submittedAtMs >= config.maxAffinityWaitMs) return next
         return order.firstOrNull { it.job.model.id in residents } ?: next
     }
 
-    /** Fails queued jobs that were cancelled or waited too long. Under [lock]. */
+    /**
+     * What can be taken while requests are being served: one for a model that shares its steps,
+     * or a command that closes nothing. Whatever needs the lane for itself waits for the
+     * others to finish, and once it has waited long enough nobody new is taken before it, those
+     * that had no place yet included.
+     */
+    private fun pickBesideLocked(head: Item, now: Long): Item? {
+        val waiting = inTurns()
+        val next = head as? Item.Command ?: waiting.firstOrNull { !joins(it.job.model) && now - it.job.submittedAtMs >= config.maxAffinityWaitMs }
+        val closes = when (next) {
+            null -> emptyList()
+            is Item.Generate -> inTheWayOf(next.job.model)
+            is Item.Command -> closedBy(next.action)
+        }
+        // Only those that came after it: else two that wait for two models would send each other back for ever.
+        val after = (next as? Item.Generate)?.job
+        val back = closes.flatMap { it.batch?.withdraw(after = after).orEmpty() }.map { Item.Generate(it.job) }
+        queue.addAll(back)
+        if (back.isNotEmpty()) publishQueueLocked()
+        return when {
+            // Now, also when nobody had begun: no step would come after which to look again.
+            next != null && closes.none { it.busy } -> next
+            closes.isEmpty() -> waiting.firstOrNull { joins(it.job.model) }
+            // No other model is opened into the room that is being made.
+            else -> waiting.firstOrNull { item -> residents[item.job.model.id]?.let { it.busy && it !in closes } == true }
+        }
+    }
+
+    /** The models serving someone that [action] closes, and whose requests must then be done first. */
+    private fun closedBy(action: Action): List<Resident> = when (action) {
+        is Action.Load -> if (action.entry.id in residents) emptyList() else inTheWayOf(action.entry)
+        is Action.Unload -> residents.values.filter { it.busy && (action.id == null || action.id == it.entry.id) }
+        is Action.Retire -> residents.values.filter { it.busy && action.id == it.entry.id }
+        else -> emptyList()
+    }
+
+    /** The models serving someone that must be done before [entry] can be served: all if it needs the lane for itself, else as many as leave it room, always in the same order. */
+    private fun inTheWayOf(entry: ModelEntry): List<Resident> {
+        val busy = residents.values.filter { it.busy }.sortedBy { it.loadedAtMs }
+        if (!sharesSteps(entry)) return busy
+        return busy.take((0..busy.size).first { it == busy.size || hasRoomFor(entry, busy.drop(it)) })
+    }
+
+    /** Those that wait, the client first whose last turn is longest ago. A stable sort: a client's own requests, and clients that have had no turn, stay in arrival order. */
+    private fun inTurns(): List<Item.Generate> = queue.filterIsInstance<Item.Generate>().sortedBy { lastTurn[it.job.request.client.id] ?: 0 }
+
+    /** Whether requests for [entry] can be served beside those being served now. Until it was opened once, its name says whether it shares. */
+    private fun joins(entry: ModelEntry): Boolean = sharesSteps(entry) && (entry.id in residents || hasRoomFor(entry, residents.values.filter { it.busy }))
+
+    private fun sharesSteps(entry: ModelEntry): Boolean = shares[entry.id] ?: ModelMemory.isShared(entry.id)
+
     /** Fails queued jobs that were cancelled or waited too long; true when it removed any. */
     private fun purgeLocked(now: Long): Boolean {
         val cfg = config
@@ -597,19 +795,36 @@ class Engine(
         val id = job.request.client.id
         val left = (perClient[id] ?: 1) - 1
         if (left <= 0) perClient.remove(id) else perClient[id] = left
+        if (left <= 0) promptChars.remove(id) else promptChars[id] = (promptChars[id] ?: 0) - job.prompt.chars
     }
 
     /**
-     * Charges [job] for the time it held the lane, before the next one is picked, and refuses
+     * Charges [job] for the phone's time it took, before the next one is picked, and refuses
      * whatever else its client has waiting when that used up its phone time. Under [lock].
      */
-    private fun chargeLocked(job: Job, startedAtMs: Long) {
+    private fun chargeLocked(job: Job, ms: Long) {
         val client = job.request.client
         val now = clock()
-        phoneTime.charge(client.id, now, now - startedAtMs)
+        phoneTime.charge(client.id, now, ms)
         val hourly = client.hourlyMs ?: return
         val wait = phoneTime.waitMs(client.id, hourly, now)
+        if (wait > 0) refuseWaitingLocked(client, hourly, wait)
+    }
+
+    /** Once nothing is left of its [hourly] time, refuses what [client] has waiting, in the queue and for a place, and lets each model go on with one of its replies. */
+    private fun refuseSpentLocked(client: ClientId, hourly: Long, now: Long) {
+        leftMs[client.id] = phoneTime.leftMs(client.id, hourly, now)
+        val wait = phoneTime.waitMs(client.id, hourly, now)
         if (wait <= 0) return
+        for (sequence in residents.values.flatMap { it.batch?.withdraw(client.id).orEmpty() }) {
+            releaseLocked(sequence.job)
+            fail(sequence.job, FailureKind.OUT_OF_TIME, outOfTime(hourly, wait), wait)
+        }
+        residents.values.forEach { it.batch?.keepOne(client.id, outOfTime(hourly, wait)) }
+        refuseWaitingLocked(client, hourly, wait)
+    }
+
+    private fun refuseWaitingLocked(client: ClientId, hourly: Long, wait: Long) {
         queue.filterIsInstance<Item.Generate>().filter { it.job.request.client.id == client.id }.forEach { waiting ->
             queue.remove(waiting)
             releaseLocked(waiting.job)
@@ -617,44 +832,168 @@ class Engine(
         }
     }
 
-    private suspend fun runJob(job: Job) {
+    private suspend fun runJob(item: Item.Generate) {
+        val job = item.job
         val started = clock()
-        job.startedAtMs = started
+        var joined = false
+        var charged = false
+        val opening = residents[job.model.id]?.spoiled ?: true
+        current = job
         try {
             job.cancelled?.let { return fail(job, it, "Cancelled before it started.") }
-            val loadStarted = clock()
-            val opening = job.model.id !in residents
             val resident = try {
                 residentFor(job.model)
             } catch (failure: RuntimeFailure) {
                 return fail(job, FailureKind.MODEL_UNAVAILABLE, failure.message ?: "The model could not be loaded.")
             }
             // Zero unless this request paid for the open: a resident model costs nothing here.
-            val loadMs = if (opening) clock() - loadStarted else 0
-            job.emit(JobEvent.Started(job.model.id, started - job.submittedAtMs, loadMs))
-            generate(job, resident, started - job.submittedAtMs, loadMs)
+            if (opening) job.loadMs = clock() - started
+            if (resident.batch != null) {
+                // Opening the model is charged here, once; the steps are charged as they are computed.
+                if (opening) lock.withLock { phoneTime.charge(job.request.client.id, clock(), job.loadMs, shared = true) }
+                charged = true
+                job.request.client.hourlyMs?.let { hourly ->
+                    leftMs[job.request.client.id] = lock.withLock { phoneTime.leftMs(job.request.client.id, hourly, clock()) }
+                }
+                // Turning its text into tokens takes the phone's time as well, also when the text turns out too long.
+                val began = clock()
+                joined = try {
+                    join(job, resident.batch)
+                } finally {
+                    listener.spent(job, (clock() - began).coerceAtLeast(0).toDouble())
+                }
+                return
+            }
+            if (serving) {
+                // Opened beside a model that is busy, only to find that it cannot share the lane.
+                joined = true
+                lock.withLock {
+                    queue.add(0, item)
+                    publishQueueLocked()
+                }
+                return
+            }
+            job.startedAtMs = started
+            job.emit(JobEvent.Started(job.model.id, started - job.submittedAtMs, job.loadMs))
+            generate(job, resident, started - job.submittedAtMs, job.loadMs)
         } catch (cancelled: CancellationException) {
             fail(job, FailureKind.SHUTTING_DOWN, "The server is stopping.")
             throw cancelled
         } finally {
+            // Among those served together before it stops being the current one, so that whoever cancels always finds it.
+            publishTogether()
             current = null
-            withContext(NonCancellable) {
-                lock.withLock {
-                    releaseLocked(job)
-                    chargeLocked(job, started)
-                    publishQueueLocked()
-                }
-            }
+            // It may have opened the model on an earlier turn, before its own could come.
+            if (!joined) release(job, clock() - started + if (opening) 0 else job.loadMs, shared = charged)
             trimResidents()
-            setLane(LaneState.IDLE, running = null)
-            publishResidents()
-            meanJobMs = meanJobMs * (1 - EWMA) + (clock() - started) * EWMA
+            publishTogether()
         }
     }
 
+    /** Gives back the place [job] took in every count, and charges its client. */
+    private suspend fun release(job: Job, tookMs: Long, shared: Boolean) {
+        withContext(NonCancellable) {
+            lock.withLock {
+                releaseLocked(job)
+                if (!shared) chargeLocked(job, tookMs)
+                publishQueueLocked()
+            }
+        }
+        meanJobMs = if (meanJobMs == 0.0) tookMs.toDouble() else meanJobMs * (1 - EWMA) + tookMs * EWMA
+    }
+
+    /** Puts [job] among those [batch] serves; false when it ended here. */
+    private fun join(job: Job, batch: SharedBatch): Boolean {
+        val prompt = job.prompt
+        val session = batch.session
+        val root = batch.pool.root(job.request.client.id)
+        val plain = session.encode(prompt.text)
+        val window = batch.window
+        // The ledger's rendering is used only when it fits and more of it is already in memory.
+        val exact = prompt.verbatim?.let { session.encode(it) }
+            ?.takeIf { (window == null || it.size < window) && batch.pool.known(root, Tokens(it)) > batch.pool.known(root, Tokens(plain)) }
+        val tokens = exact ?: plain
+        if (tokens.isEmpty() || (window != null && tokens.size >= window)) {
+            fail(job, FailureKind.CONTEXT_OVERFLOW, "This prompt is ${tokens.size} tokens; '${job.model.id}' reads at most $window.")
+            return false
+        }
+        val budget = minOf(job.request.maxTokens ?: Int.MAX_VALUE, window ?: Int.MAX_VALUE)
+        batch.add(
+            SharedBatch.Sequence(
+                job = job,
+                text = if (exact != null) prompt.verbatim else prompt.text,
+                verbatim = exact != null,
+                prompt = tokens,
+                pipeline = TokenPipeline(prompt.template?.stopMarkers.orEmpty(), job.request.stop, budget, prompt.startsInThought, prompt.toolsOffered),
+                temperature = job.request.temperature ?: config.defaultTemperature,
+            ),
+        )
+        return true
+    }
+
+    /** What the engine does with the requests a model serves together. On the lane. */
+    private val listener = object : SharedBatch.Listener {
+        override fun mayStart(job: Job, started: Int): Boolean {
+            if (started == 0 || job.request.client.hourlyMs == null) return true
+            // Before any request has shown what one takes, one at a time.
+            return meanJobMs > 0 && (leftMs[job.request.client.id] ?: return true) > started * meanJobMs
+        }
+
+        override fun spent(job: Job, ms: Double) {
+            due[job.request.client] = (due[job.request.client] ?: 0.0) + ms
+        }
+
+        override fun needsMemory(job: Job): Boolean = residents.values.any { it.entry.id != job.model.id && it.batch?.giveWayTo(job) == true }
+
+        override fun started(sequence: SharedBatch.Sequence) {
+            val job = sequence.job
+            job.startedAtMs = sequence.startedAtMs
+            job.emit(JobEvent.Started(job.model.id, queueMs(job), job.loadMs))
+        }
+
+        override fun finished(sequence: SharedBatch.Sequence) {
+            val job = sequence.job
+            val finished = clock()
+            settle(sequence)
+            conclude(
+                job = job,
+                pipeline = sequence.pipeline,
+                text = sequence.text,
+                verbatim = sequence.verbatim,
+                windowFilled = sequence.full,
+                measured = Measured(
+                    prompt = sequence.promptTokens,
+                    completion = sequence.written,
+                    cached = sequence.reused,
+                    loadMs = job.loadMs,
+                    prefillMs = sequence.firstTokenAtMs - sequence.startedAtMs,
+                    decodeMs = finished - sequence.firstTokenAtMs,
+                    decodeWallMs = finished - sequence.firstTokenAtMs,
+                    firstTokenMs = sequence.firstTokenAtMs - job.submittedAtMs,
+                ),
+                queueMs = queueMs(job),
+            )
+        }
+
+        override fun failed(sequence: SharedBatch.Sequence, kind: FailureKind, message: String) {
+            settle(sequence)
+            fail(sequence.job, kind, message.ifEmpty { cancelMessage(kind) })
+        }
+
+        private fun settle(sequence: SharedBatch.Sequence) {
+            sequence.job.phoneMs = sequence.phoneMs.toLong() + sequence.job.loadMs
+            ended += sequence.job
+        }
+    }
+
+    private fun queueMs(job: Job) = (job.startedAtMs - job.submittedAtMs - job.loadMs).coerceAtLeast(0)
+
+    /** Requests a step ended, until the counts are brought up to date. */
+    private val ended = LinkedHashSet<Job>()
+
     private fun generate(job: Job, resident: Resident, queueMs: Long, loadMs: Long) {
         val prompt = job.prompt
-        val session = resident.session
+        val session = resident.session as LlmSession
         val markers = prompt.template?.stopMarkers.orEmpty()
 
         // The sequence cache. An extension is fed as a suffix only when the boundary sits
@@ -748,7 +1087,7 @@ class Engine(
                 if (givesWay(job, now - firstTokenAt)) pipeline.cutHere()
                 if (now - lastProgressAt >= PROGRESS_MS) {
                     lastProgressAt = now
-                    _status.update { it.copy(running = currentProgress(pipeline.tokens, firstTokenAt)) }
+                    _status.update { it.copy(jobs = listOf(currentProgress(pipeline.tokens, firstTokenAt))) }
                 }
                 // The only place stop() is called: inside the running generation's own
                 // callback, so it cannot reach any other job. Re-issued on every token
@@ -771,8 +1110,6 @@ class Engine(
         }
         val finished = clock()
 
-        val (tail, calls) = pipeline.finish()
-        if (!tail.isEmpty) job.emit(JobEvent.Delta(tail.content, tail.reasoning))
         job.cancelled?.let { return fail(job, it, cancelMessage(it)) }
 
         // Accounting. The runtime's own position after the prompt is the exact count, however
@@ -791,44 +1128,73 @@ class Engine(
 
         // Kept only after the template's own end marker, when the runtime is known to hold
         // exactly the prompt and the reply (the unfed end token is re-fed by the next turn).
-        val clean = prompt.chat && pipeline.endedOnMarker && pipeline.markerAlone && !pipeline.cut
-        if (clean) {
+        if (isClean(prompt, pipeline)) {
             resident.fedText = text + pipeline.rawAnswer
             resident.owner = job.request.client.id
         }
+        conclude(
+            job = job,
+            pipeline = pipeline,
+            text = text,
+            verbatim = useVerbatim,
+            windowFilled = windowFilled,
+            measured = Measured(
+                prompt = promptTokens,
+                completion = completionTokens,
+                cached = reused,
+                estimated = if (exact == null) aheadTokens else 0,
+                loadMs = loadMs,
+                prefillMs = fedMs + (outcome.prefillMs.takeIf { it > 0 } ?: ((firstTokenAt.takeIf { it > 0 } ?: finished) - generateStarted)),
+                decodeMs = outcome.decodeMs.takeIf { it > 0 } ?: (if (firstTokenAt > 0) finished - firstTokenAt else 0),
+                decodeWallMs = if (firstTokenAt > 0) finished - firstTokenAt else 0,
+                firstTokenMs = if (firstTokenAt > 0) firstTokenAt - job.submittedAtMs else 0,
+            ),
+            queueMs = queueMs,
+        )
+    }
 
+    /** Whether the reply ended by the template's own marker, so that a next turn can go on from it. */
+    private fun isClean(prompt: PreparedPrompt, pipeline: TokenPipeline) = prompt.chat && pipeline.endedOnMarker && pipeline.markerAlone && !pipeline.cut
+
+    /** Ends a reply: the rest of its text, its record and its result. */
+    private fun conclude(job: Job, pipeline: TokenPipeline, text: String, verbatim: Boolean, windowFilled: Boolean, measured: Measured, queueMs: Long) {
+        val prompt = job.prompt
+        val (tail, calls) = pipeline.finish()
+        if (!tail.isEmpty) job.emit(JobEvent.Delta(tail.content, tail.reasoning))
         val finish = when {
             calls.isNotEmpty() -> FinishReason.TOOL_CALLS
             pipeline.endedOnMarker || pipeline.endedOnStop -> FinishReason.STOP
             pipeline.cut || windowFilled -> FinishReason.LENGTH
             else -> FinishReason.STOP
         }
-        val prefillMs = fedMs + (outcome.prefillMs.takeIf { it > 0 } ?: ((firstTokenAt.takeIf { it > 0 } ?: finished) - generateStarted))
-        val decodeMs = outcome.decodeMs.takeIf { it > 0 } ?: (if (firstTokenAt > 0) finished - firstTokenAt else 0)
         val result = GenerationResult(
             model = job.model.id,
             finishReason = finish,
             content = pipeline.content.toString(),
             reasoning = pipeline.reasoning.toString(),
             toolCalls = calls.mapIndexed { index, call -> call.copy(id = "call_${job.id.takeLast(ID_TAIL)}_$index") },
-            promptTokens = promptTokens,
-            completionTokens = completionTokens,
-            cachedTokens = reused,
+            promptTokens = measured.prompt,
+            completionTokens = measured.completion,
+            cachedTokens = measured.cached,
             stopSequence = pipeline.stoppedBy,
             timings = JobTimings(
                 queueMs = queueMs,
-                loadMs = loadMs,
-                prefillMs = prefillMs,
-                decodeMs = decodeMs,
-                firstTokenMs = if (firstTokenAt > 0) firstTokenAt - job.submittedAtMs else 0,
+                loadMs = measured.loadMs,
+                prefillMs = measured.prefillMs,
+                decodeMs = measured.decodeMs,
+                firstTokenMs = measured.firstTokenMs,
             ),
         )
-        if (clean) {
+        // A model that serves many finds what it holds page by page. There a reply that was cut
+        // off, or ended by a stop string, can be gone on from as well; one that never got past
+        // its reasoning cannot, for there is no text to know it by.
+        val known = prompt.chat && sharesSteps(job.model) && result.content.isNotBlank()
+        if (known || isClean(prompt, pipeline)) {
             learn(
                 ledgerKey = ledgerKey(job.model.id, job.request.client.id),
                 prompt = prompt,
                 rendered = text,
-                messages = (if (useVerbatim) prompt.verbatimMessages else null) ?: prompt.chatInput?.messages.orEmpty(),
+                messages = (if (verbatim) prompt.verbatimMessages else null) ?: prompt.chatInput?.messages.orEmpty(),
                 raw = pipeline.rawAnswer,
                 content = result.content,
                 calls = result.toolCalls,
@@ -836,22 +1202,7 @@ class Engine(
             )
         }
         // Recorded before the job completes, so a client holding its answer finds it counted.
-        record(
-            job,
-            finish,
-            null,
-            Measured(
-                prompt = result.promptTokens,
-                completion = completionTokens,
-                cached = reused,
-                estimated = if (exact == null) aheadTokens else 0,
-                loadMs = loadMs,
-                prefillMs = prefillMs,
-                decodeMs = decodeMs,
-                decodeWallMs = if (firstTokenAt > 0) finished - firstTokenAt else 0,
-                firstTokenMs = result.timings.firstTokenMs,
-            ),
-        )
+        record(job, finish, null, measured)
         job.complete(JobEvent.Finished(result))
     }
 
@@ -870,7 +1221,7 @@ class Engine(
                         .forEach(::evict)
                 is Action.Retire -> forget(action.id)
                 is Action.EvictIdle -> evictIdleNow(action.force)
-                Action.TrimResidents -> trimResidents()
+                Action.TrimResidents -> makeWay()
                 is Action.ForgetFailures -> {
                     broken.keys.retainAll(action.keep)
                     _status.update { it.copy(broken = broken.toMap()) }
@@ -879,7 +1230,7 @@ class Engine(
             }
             publishResidents()
         } finally {
-            setLane(LaneState.IDLE, running = null)
+            publishTogether()
             failure?.let { item.done.completeExceptionally(it) } ?: item.done.complete(Unit)
         }
     }
@@ -887,7 +1238,10 @@ class Engine(
     private fun evictIdleNow(force: Boolean) {
         val now = clock()
         val idleFor = config.idleUnloadMs
-        residents.values.filter { force || (idleFor > 0 && now - it.lastUsedMs >= idleFor) }.forEach(::evict)
+        // One that is answering stays, and lets go of the conversations it only keeps.
+        val (busy, quiet) = residents.values.partition { it.batch?.isEmpty == false }
+        if (force) busy.forEach { it.batch?.pool?.clear() }
+        quiet.filter { force || (idleFor > 0 && now - it.lastUsedMs >= idleFor) }.forEach(::evict)
     }
 
     private fun setFailure(id: String, reason: String?) {
@@ -905,29 +1259,64 @@ class Engine(
         ledgers = ledgers.filterKeys { !it.startsWith(id + "\u0000") }
     }
 
-    /** Evicts the least recently used until [entry] fits by count and by memory. */
+    /** Evicts the least recently used until [entry] fits by count and by memory, never one that serves someone. */
     private fun makeRoomFor(entry: ModelEntry) {
-        val capacity = minOf(config.maxResidentModels, runtime.maxResidentModels).coerceAtLeast(1)
-        while (residents.isNotEmpty() && (residents.size >= capacity || !fitsBeside(entry))) {
-            evict(residents.values.minBy { it.lastUsedMs })
+        while (!hasRoomFor(entry, residents.values)) {
+            val oneOldTooMany = !sharesSteps(entry) && oldKind(residents.values) >= runtime.maxResidentModels.coerceAtLeast(1)
+            evict(residents.values.filter { !it.busy && (!oneOldTooMany || it.batch == null) }.minByOrNull { it.lastUsedMs } ?: return)
         }
     }
 
+    /** [EngineConfig.maxResidentModels] is about those kept for later: users of two models are served at once if both fit. */
+    private fun hasRoomFor(entry: ModelEntry, beside: Collection<Resident>): Boolean =
+        (sharesSteps(entry) || oldKind(beside) < runtime.maxResidentModels.coerceAtLeast(1)) && beside.count { !it.busy } < keptModels && fits(entry, beside)
+
+    /** How many hold one conversation: [LlmRuntime.maxResidentModels] is about their threads, and the others have their own. */
+    private fun oldKind(models: Collection<Resident>): Int = models.count { it.batch == null }
+
+    private val keptModels: Int get() = config.maxResidentModels.coerceAtLeast(1)
+
     /**
-     * Whether [entry] fits in memory beside the models already there. Each passed the phone on
+     * Whether [entry] fits in memory [beside] models already there. Each passed the phone on
      * its own; two together could still take more than it has and get the app, or the apps
      * calling it, killed (codex review). Unknown needs count as not fitting: alone is safe.
+     * What conversations hold now counts too: it cannot be taken back while they go on.
      */
-    private fun fitsBeside(entry: ModelEntry): Boolean {
+    private fun fits(entry: ModelEntry, beside: Collection<Resident>): Boolean {
         val budget = config.memoryBudgetBytes ?: return true
-        val needs = residents.values.map { ModelMemory.needFor(it.entry) } + ModelMemory.needFor(entry)
-        return needs.all { it != null } && needs.sumOf { it ?: 0 } <= budget
+        val needs = beside.map { need(it.entry, it.batch != null) } + need(entry, sharesSteps(entry))
+        val held = beside.mapNotNull { it.batch?.pool }.sumOf { it.usedBytes - it.idleBytes }
+        // They take pages from one budget, so the least there must be is there once.
+        val least = if (sharesSteps(entry) || beside.any { it.batch != null }) ModelMemory.LEAST_PAGES else 0
+        return needs.all { it != null } && needs.sumOf { it ?: 0 } + held + least <= budget && phoneHas((needs.last() ?: 0) + least, beside)
     }
+
+    /** Whether the phone has [bytes] left now for one more model [beside] others, once those not named are closed. One that is alone is always tried. */
+    private fun phoneHas(bytes: Long, beside: Collection<Resident>): Boolean {
+        if (beside.isEmpty()) return true
+        val spare = spare() ?: return true
+        val closing = residents.values.filter { it !in beside }.sumOf { (need(it.entry, it.batch != null) ?: 0) + (it.batch?.pool?.usedBytes ?: 0) }
+        return bytes <= spare + closing + beside.sumOf { it.batch?.pool?.idleBytes ?: 0 }
+    }
+
+    /** [LlmRuntime.spareBytes], asked again when a model was closed or opened and otherwise once a second. */
+    private fun spare(): Long? {
+        if (clock() - spareAt >= SPARE_EVERY_MS) {
+            spareBytes = runtime.spareBytes()
+            spareAt = clock()
+        }
+        return spareBytes
+    }
+
+    private var spareBytes: Long? = null
+    private var spareAt = 0L
+    private var budgetedAt = 0L
 
     /** The resident session for [entry], loading it (and evicting to make room) if needed. */
     private fun residentFor(entry: ModelEntry): Resident {
         trimResidents(keep = entry.id)
         residents[entry.id]?.let {
+            if (it.spoiled) return@let evict(it)
             it.lastUsedMs = clock()
             return it
         }
@@ -938,7 +1327,28 @@ class Engine(
             throw RuntimeFailure(it)
         }
         makeRoomFor(entry)
-        setLane(LaneState.LOADING, running = current?.let { running(it, 0, 0) }, loading = entry.id)
+        setLane(LaneState.LOADING, listOfNotNull(current?.let { running(it, 0, 0) }), loading = entry.id)
+        // Pages kept in case they are asked for again make way before it is loaded, not after.
+        budgetPages(entry)
+        pages.room(0)
+        val (facts, session) = open(entry)
+        val window = facts.contextLength ?: entry.contextLength
+        val callChars = if (facts.chunkedPrefill) {
+            minOf(GENERATE_TAIL_CHARS, (facts.prefillLength ?: Int.MAX_VALUE) - 1).coerceAtLeast(1)
+        } else {
+            Int.MAX_VALUE
+        }
+        val now = clock()
+        val resident = Resident(entry, session, (session as? SharedSession)?.let { batchOf(it, window) }, window, callChars, now, runtime.activeThreads())
+        residents[entry.id] = resident
+        shares = shares + (entry.id to (resident.batch != null))
+        budgetPages()
+        window?.let { knownWindows = knownWindows + (entry.id to it) }
+        publishResidents()
+        return resident
+    }
+
+    private fun open(entry: ModelEntry): Pair<ModelFacts, ModelSession> {
         // Watched like a generation: a load whose native call never returns would otherwise
         // hold the lane, and every request behind it, for good (codex review).
         loadingSince = clock()
@@ -949,32 +1359,39 @@ class Engine(
             throw cancelled
         } catch (failure: Throwable) {
             loadingSince = 0
+            budgetPages()
             val reason = failure.message ?: failure::class.simpleName ?: "unknown error"
             broken[entry.id] = reason
             _status.update { it.copy(broken = broken.toMap()) }
             throw RuntimeFailure(reason, failure)
         }
         loadingSince = 0
-        val window = facts.contextLength ?: entry.contextLength
-        val callChars = if (facts.chunkedPrefill) {
-            minOf(GENERATE_TAIL_CHARS, (facts.prefillLength ?: Int.MAX_VALUE) - 1).coerceAtLeast(1)
-        } else {
-            Int.MAX_VALUE
-        }
-        val now = clock()
-        val resident = Resident(entry, session, window, callChars, now, runtime.activeThreads())
-        residents[entry.id] = resident
-        window?.let { knownWindows = knownWindows + (entry.id to it) }
-        publishResidents()
-        return resident
+        return facts to session
+    }
+
+    private fun batchOf(session: SharedSession, window: Int?) = SharedBatch(session, PagePool(session, pages), pages, window, { config }, clock, listener)
+
+    /** What is only kept for later goes when the phone needs the memory, pages first: once a second while serving, every [IDLE_CHECK_MS] while nobody asks. */
+    private fun makeWay() {
+        budgetPages()
+        pages.room(0)
+        spareAt = 0
+        trimResidents()
+    }
+
+    /** Those of [idle] that one must go of: any when the phone is short of memory or more are kept than may be, else of the old kind when there are too many of it. */
+    private fun tooMany(idle: List<Resident>): List<Resident> = when {
+        residents.size > 1 && (spare() ?: 0) < 0 -> idle
+        residents.values.count { !it.busy } > keptModels -> idle
+        oldKind(residents.values) > runtime.maxResidentModels.coerceAtLeast(1) -> idle.filter { it.batch == null }
+        else -> emptyList()
     }
 
     /** Only the lane closes sessions; pressure never frees a model during native execution. */
     private fun trimResidents(keep: String? = null) {
-        val capacity = minOf(config.maxResidentModels, runtime.maxResidentModels).coerceAtLeast(1)
         var changed = false
-        while (residents.size > capacity) {
-            val oldest = residents.values.filter { it.entry.id != keep }.minByOrNull { it.lastUsedMs } ?: break
+        while (true) {
+            val oldest = tooMany(residents.values.filter { it.entry.id != keep && !it.busy }).minByOrNull { it.lastUsedMs } ?: break
             evict(oldest)
             changed = true
         }
@@ -983,9 +1400,37 @@ class Engine(
         if (changed) publishResidents()
     }
 
+    /** Memory for the conversations of every model that serves many. */
+    private val pages = PageBudget(UNKNOWN_MEMORY_PAGES)
+
+    /**
+     * What the phone can give models, less what those in memory take themselves, and one that is
+     * [loading]. And no more than it has: a share of all its memory says nothing about the other
+     * apps, and with 3.5 GB one ran this app out of memory within twelve minutes, mostly for
+     * conversations kept in case they go on.
+     */
+    private fun budgetPages(loading: ModelEntry? = null) {
+        val coming = loading?.let { itself(it, ModelMemory.isShared(it.id)) } ?: 0
+        val share = config.memoryBudgetBytes?.let { all -> all - residents.values.sumOf { itself(it.entry, it.batch != null) } }
+        spareAt = 0
+        budgetedAt = clock()
+        val now = spare()?.let { pages.usedBytes + it }
+        pages.bytes = (listOfNotNull(share, now).minOrNull() ?: return).minus(coming).coerceAtLeast(ModelMemory.LEAST_PAGES)
+    }
+
+    private fun itself(entry: ModelEntry, shares: Boolean): Long = need(entry, shares) ?: entry.sizeBytes
+
+    /** What [entry] takes, without the conversations of one that serves many; null when unknown. */
+    private fun need(entry: ModelEntry, shares: Boolean): Long? = if (shares) entry.sizeBytes + ModelMemory.RUNTIME_BYTES else ModelMemory.needFor(entry)
+
     private fun evict(resident: Resident) {
+        resident.batch?.let {
+            it.abandon("The model was closed.")
+            pages.pools -= it.pool
+        }
         residents.remove(resident.entry.id)
         runCatching { resident.session.close() }
+        budgetPages()
     }
 
     // ------------------------------------------------------------------------------------
@@ -1007,9 +1452,9 @@ class Engine(
             if (lock.withLock { purgeLocked(now) }) wake.trySend(Unit)
 
             val running = current
-            if (running != null && now - running.submittedAtMs >= config.requestTimeoutMs) {
-                running.cancel(FailureKind.DEADLINE)
-            }
+            fun overdue(since: Long, limit: Long) = since > 0 && now - since >= limit
+            // Those served together are looked at before each step (SharedBatch.clean).
+            if (running != null && overdue(running.startedAtMs, config.requestTimeoutMs)) running.cancel(FailureKind.DEADLINE)
             // A cancelled job whose native call does not return is a wedged runtime, not a
             // slow one: nothing else can run until it does.
             if (running != null && running.cancelled != null) {
@@ -1024,8 +1469,7 @@ class Engine(
             } else {
                 watched = null
             }
-            val load = loadingSince
-            if (!wedged && load > 0 && now - load >= config.loadDeadlineMs) {
+            if (!wedged && (overdue(loadingSince, config.loadDeadlineMs) || overdue(stepSince, config.stepDeadlineMs))) {
                 wedged = true
                 _status.update { it.copy(lane = LaneState.WEDGED, admission = Admission.WEDGED) }
                 onWedged()
@@ -1033,13 +1477,10 @@ class Engine(
 
             // Not while a model loads: the runtime's capacity is read under the lock a native
             // load holds, and a hung load would then hang its own watchdog (codex review).
-            val quiet = running == null && loadingSince == 0L && !stopping
+            val quiet = live.isEmpty() && loadingSince == 0L && !stopping
             if (quiet && now >= idleCheckAt) {
                 idleCheckAt = now + IDLE_CHECK_MS
-                val capacity = minOf(config.maxResidentModels, runtime.maxResidentModels).coerceAtLeast(1)
-                if (_status.value.resident.size > capacity) {
-                    scope.launch { runCatching { command(Action.TrimResidents) } }
-                }
+                if (_status.value.resident.isNotEmpty()) scope.launch { runCatching { command(Action.TrimResidents) } }
                 val idleFor = config.idleUnloadMs
                 val stale = idleFor > 0 && _status.value.resident.any { now - it.lastUsedMs >= idleFor }
                 if (stale) scope.launch { runCatching { evictIdle(force = false) } }
@@ -1048,13 +1489,17 @@ class Engine(
     }
 
     private fun onEnvironment(env: Environment) {
-        if (env.thermal >= config.cancelRunningAt) current?.cancel(FailureKind.OVERHEATED)
-        val admission = when (refusalFor(env, config)) {
-            null -> if (stopping) Admission.STOPPED else Admission.OPEN
-            is Refusal.Paused -> if (env.thermal >= config.stopAdmittingAt) Admission.PAUSED_THERMAL else Admission.PAUSED_BATTERY
+        if (env.thermal >= config.restAt) current?.cancel(FailureKind.OVERHEATED)
+        if (env.thermal >= config.cancelRunningAt) together.forEach { it.cancel(FailureKind.OVERHEATED) }
+        val refusal = refusalFor(env, config)
+        val admission = when {
+            stopping -> Admission.STOPPED
+            refusal == null -> Admission.OPEN
+            refusal is Refusal.Paused -> if (env.thermal >= config.stopAdmittingAt) Admission.PAUSED_THERMAL else Admission.PAUSED_BATTERY
             else -> _status.value.admission
         }
         _status.update { it.copy(admission = admission) }
+        wake.trySend(Unit)
     }
 
     private fun refusalFor(env: Environment, cfg: EngineConfig): Refusal? = when {
@@ -1095,6 +1540,8 @@ class Engine(
         val now = clock()
         val succeeded = finish != null
         val device = environment.value
+        // A request among many begins after its model is open, any other before.
+        val openedMs = if (sharesSteps(job.model)) job.loadMs else 0
         val entry = JobRecord(
             id = job.id,
             model = job.model.id,
@@ -1105,9 +1552,9 @@ class Engine(
             promptTokens = measured.prompt,
             completionTokens = measured.completion,
             cachedTokens = measured.cached,
-            queueMs = (job.startedAtMs.takeIf { it > 0 } ?: now) - job.submittedAtMs,
+            queueMs = ((job.startedAtMs.takeIf { it > 0 } ?: now) - job.submittedAtMs - openedMs).coerceAtLeast(0),
             totalMs = now - job.submittedAtMs,
-            loadMs = measured.loadMs,
+            loadMs = maxOf(measured.loadMs, openedMs),
             prefillMs = measured.prefillMs,
             decodeMs = measured.decodeMs,
             decodeWallMs = measured.decodeWallMs,
@@ -1120,6 +1567,7 @@ class Engine(
             thermal = device.thermal,
             batteryPercent = device.batteryPercent,
             charging = device.charging,
+            phoneMs = job.phoneMs,
         )
         _status.update { status ->
             val totals = status.totals
@@ -1152,20 +1600,60 @@ class Engine(
         firstTokenAtMs = firstTokenAt,
     )
 
-    private fun setLane(state: LaneState, running: RunningJob?, loading: String? = null) {
+    private fun setLane(state: LaneState, jobs: List<RunningJob>, loading: String? = null) {
         if (wedged) return
-        _status.update { it.copy(lane = state, running = running, loading = loading) }
+        _status.update { it.copy(lane = state, jobs = jobs, loading = loading) }
     }
+
+    private fun setLane(state: LaneState, running: RunningJob) = setLane(state, listOf(running))
+
+    /** What is being served together, after a step or a change: for the counts, the reaper and whoever watches. */
+    private fun publishTogether() {
+        val sequences = residents.values.flatMap { it.batch?.sequences.orEmpty() }
+        together = sequences.map { it.job }
+        val begun = sequences.filter { it.startedAtMs > 0 }
+        placedBy = begun.groupingBy { it.owner }.eachCount()
+        val now = clock()
+        val state = when {
+            begun.isEmpty() -> LaneState.IDLE
+            begun.any { it.firstTokenAtMs > 0 } -> LaneState.GENERATING
+            else -> LaneState.PREFILLING
+        }
+        // Not after every step: each update is copied for everyone who watches the server.
+        if (state != _status.value.lane || begun.size != _status.value.jobs.size || now - publishedAt >= PROGRESS_MS) {
+            publishedAt = now
+            setLane(
+                state,
+                begun.map {
+                    val read = if (it.firstTokenAtMs > 0) it.promptTokens else it.read
+                    running(it.job, it.written, it.reused, it.firstTokenAtMs).copy(
+                        prefillStartedAtMs = it.startedAtMs,
+                        promptChars = it.text.length,
+                        prefilledChars = it.charsIn(read),
+                    )
+                },
+            )
+            _status.update { it.copy(queued = waitingJobs + sequences.size - begun.size) }
+            publishResidents()
+        }
+    }
+
+    private var publishedAt = 0L
+
+    /** Requests in the queue proper, not counting those a model has taken on but not begun. */
+    @Volatile private var waitingJobs = 0
 
     private fun publishQueueLocked() {
         val waiting = queue.filterIsInstance<Item.Generate>()
         waitingClients = waiting.map { it.job.request.client.id }.toSet()
-        _status.update { it.copy(queued = waiting.size) }
+        waitingJobs = waiting.size
+        _status.update { it.copy(queued = waiting.size + together.size - placed) }
     }
 
     private fun publishResidents() {
         val snapshot = residents.values.map {
-            ResidentInfo(it.entry.id, it.window, it.heldTokens, it.loadedAtMs, it.lastUsedMs)
+            val held = it.batch?.let { batch -> batch.pool.knownPages * batch.session.pageTokens } ?: it.heldTokens
+            ResidentInfo(it.entry.id, it.window, held, it.loadedAtMs, it.lastUsedMs)
         }
         _status.update { it.copy(resident = snapshot) }
     }
@@ -1188,7 +1676,9 @@ class Engine(
     /** One loaded model and what its runtime is known to hold. Lane-confined. */
     private class Resident(
         val entry: ModelEntry,
-        val session: LlmSession,
+        val session: ModelSession,
+        /** Its requests, when it serves many at once; what follows [lastUsedMs] is then unused. */
+        val batch: SharedBatch?,
         val window: Int?,
         val callChars: Int,
         val loadedAtMs: Long,
@@ -1196,6 +1686,12 @@ class Engine(
         val threads: Int?,
     ) {
         var lastUsedMs: Long = loadedAtMs
+
+        /** Whether it serves requests together now. */
+        val busy: Boolean get() = batch?.isEmpty == false
+
+        /** Whether it is to be opened again before anyone uses it. */
+        val spoiled: Boolean get() = batch?.suspect == true && !busy
 
         /** The exact text the runtime holds since its last reset, or empty when unknown. */
         var fedText: String = ""
@@ -1211,11 +1707,19 @@ class Engine(
     }
 
     private companion object {
-        /** Reply ledgers kept at once, across models and keys. */
-        const val MAX_LEDGERS = 32
+        /** Characters of replies remembered at once, across models and keys, and for one of each. */
+        const val LEDGER_CHARS = 8_000_000L
+        const val KEY_LEDGER_CHARS = 1_000_000L
         const val GENEROUS_CHARS_PER_TOKEN = 6
         const val POLL_MS = 50L
         const val REAPER_MS = 250L
+        const val REST_MS = 1_000L
+
+        /** How often the phone is asked how much memory it has left. */
+        const val SPARE_EVERY_MS = 1_000L
+
+        /** Of [EngineConfig.writeStepMs], the part that taking in new requests may add between two steps: sixty documents at once held up everyone for 1.1 to 1.5 s on an M5. */
+        const val TAKING_IN_PART = 4
         const val PROGRESS_MS = 250L
         const val IDLE_CHECK_MS = 30_000L
         const val THERMAL_RETRY_MS = 60_000L
@@ -1226,7 +1730,7 @@ class Engine(
         /** What an unknown battery level counts as: never the reason to refuse work. */
         const val FULL_BATTERY_PERCENT = 100
         const val MAX_RETRY_MS = 120_000L
-        const val RECORD_BUFFER = 64
+        const val RECORD_BUFFER = 1_024
 
         /** A client id no key has, so a rendering never picks up anyone's ledger. */
         const val RENDER_ONLY = "\u0000render"
@@ -1234,9 +1738,14 @@ class Engine(
         const val ID_LENGTH = 24
         const val ID_TAIL = 8
         const val ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-        const val LEDGER_SIZE = 16
         const val MAX_OPENER_CHARS = 64
         const val PROBE = "\u0001execuserve-probe\u0001"
+
+        /** Memory for conversations when the platform cannot say what there is. */
+        const val UNKNOWN_MEMORY_PAGES = 1_024L * 1_024 * 1_024
+
+        /** How often the steps that requests share are charged to their keys. */
+        const val CHARGE_EVERY_MS = 1_000L
     }
 }
 

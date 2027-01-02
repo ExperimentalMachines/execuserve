@@ -21,7 +21,8 @@ MODEL = sys.argv[3]
 OTHER = sys.argv[4] if len(sys.argv) > 4 else None
 AUTH = {"Authorization": f"Bearer {KEY}"}
 URL = urlparse(BASE)
-client = httpx.Client(timeout=300)
+# Without this no more than 100 requests are open at once, fewer than a key may have.
+client = httpx.Client(timeout=300, limits=httpx.Limits(max_connections=None))
 results = []
 
 
@@ -210,7 +211,7 @@ def flood():
         with lock:
             codes.append((r.status_code, r.headers.get("retry-after")))
 
-    threads = [threading.Thread(target=one) for _ in range(10)]
+    threads = [threading.Thread(target=one) for _ in range(200)]  # more than the 128 a key may have unless set otherwise
     for t in threads:
         t.start()
     for t in threads:

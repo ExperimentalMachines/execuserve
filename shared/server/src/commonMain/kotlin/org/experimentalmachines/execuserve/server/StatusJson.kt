@@ -7,6 +7,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import org.experimentalmachines.execuserve.engine.EngineStatus
+import org.experimentalmachines.execuserve.engine.RunningJob
 
 /** `GET /v1/execuserve/status`: what the lane is doing, for dashboards and scripts. */
 internal object StatusJson {
@@ -16,20 +17,10 @@ internal object StatusJson {
         threads?.let { put("threads", it) }
         put("admission", status.admission.name.lowercase())
         put("queued", status.queued)
-        status.running?.let { running ->
-            putJsonObject("running") {
-                put("id", running.id)
-                put("model", running.model)
-                if (running.client.isNotEmpty()) put("client", running.client)
-                put("started_at_ms", running.startedAtMs)
-                put("generated_tokens", running.generatedTokens)
-                put("cached_tokens", running.cachedTokens)
-                put("prefill_started_at_ms", running.prefillStartedAtMs)
-                put("prompt_chars", running.promptChars)
-                put("prefilled_chars", running.prefilledChars)
-                if (running.firstTokenAtMs > 0) put("first_token_at_ms", running.firstTokenAtMs)
-            }
-        }
+        put("processing", status.jobs.size)
+        status.running?.let { put("running", running(it)) }
+        // All of them: "running" is from when there was one.
+        putJsonArray("active") { status.jobs.forEach { add(running(it)) } }
         putJsonArray("resident") {
             status.resident.forEach { model ->
                 addJsonObject {
@@ -68,5 +59,18 @@ internal object StatusJson {
                 }
             }
         }
+    }
+
+    private fun running(job: RunningJob): JsonObject = buildJsonObject {
+        put("id", job.id)
+        put("model", job.model)
+        if (job.client.isNotEmpty()) put("client", job.client)
+        put("started_at_ms", job.startedAtMs)
+        put("generated_tokens", job.generatedTokens)
+        put("cached_tokens", job.cachedTokens)
+        put("prefill_started_at_ms", job.prefillStartedAtMs)
+        put("prompt_chars", job.promptChars)
+        put("prefilled_chars", job.prefilledChars)
+        if (job.firstTokenAtMs > 0) put("first_token_at_ms", job.firstTokenAtMs)
     }
 }

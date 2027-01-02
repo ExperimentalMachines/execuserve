@@ -323,7 +323,7 @@
     return new Error(description);
   }
 
-  async function readStream(response, onChunk) {
+  async function readStream(response, onChunk, onSign) {
     if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) throw new Error("The server did not return a streaming reply.");
     const reader = response.body.getReader(), decoder = new TextDecoder();
     let buffer = "", data = [], done = false;
@@ -347,7 +347,7 @@
     };
     try {
       while (!done) {
-        const part = await reader.read();
+        const part = await reader.read(); onSign();
         consume(part.done ? decoder.decode() : decoder.decode(part.value, { stream: true }));
         if (part.done) {
           if (buffer) consume("\n"); dispatch();
@@ -361,7 +361,10 @@
     if (request || !connected) return;
     const operation = { controller: new AbortController(), stopped: false, timedOut: false, startedAt: performance.now() };
     request = operation;
-    const timeout = setTimeout(() => { operation.timedOut = true; operation.controller.abort(); }, 300000);
+    // The phone says every few seconds that it is still there, however long the queue: only silence ends the wait.
+    let timeout = null;
+    const wait = () => { clearTimeout(timeout); timeout = setTimeout(() => { operation.timedOut = true; operation.controller.abort(); }, 300000); };
+    wait();
     Object.assign(turn, { content: "", reasoning: "", status: "pending", error: "", usage: null, timings: null, progress: null, finish: null, elapsedMs: null, firstOutputMs: null });
     const messages = turn.settings.systemPrompt ? [{ role: "system", content: turn.settings.systemPrompt }] : [];
     for (const previous of active.turns) {
@@ -399,14 +402,14 @@
         if (chunk.timings) turn.timings = chunk.timings;
         $("generation-status").textContent = turn.content ? "Writing…" : turn.reasoning ? "Thinking…" : turn.progress ? prefillLabel(turn.progress) : "Reading your message…";
         if (paint === null) paint = requestAnimationFrame(() => { paint = null; updateTurn(turn); });
-      });
+      }, wait);
       if (!turn.content && !turn.reasoning) throw new Error("The model returned an empty reply. Try again or choose another model.");
       turn.status = "complete";
     } catch (error) {
       if (operation.stopped) turn.status = "stopped";
       else {
         turn.status = "error";
-        turn.error = operation.timedOut ? "The reply timed out after five minutes." : error instanceof TypeError ? "Cannot reach the phone. Check that the server is running and your network is connected." : error.message;
+        turn.error = operation.timedOut ? "The phone sent nothing for five minutes." : error instanceof TypeError ? "Cannot reach the phone. Check that the server is running and your network is connected." : error.message;
         notice(turn.error, true, connected);
       }
     } finally {

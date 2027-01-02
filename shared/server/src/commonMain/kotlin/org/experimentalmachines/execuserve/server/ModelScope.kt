@@ -60,13 +60,13 @@ internal fun ApplicationCall.visibleStatus(ctx: ServerContext, clientId: String)
     val scope = hostedModel(ctx)?.id
     val status = ctx.engine.status.value
     return status.copy(
-        running = status.running?.takeIf { scope == null || it.model == scope }
-            ?.let { if (it.clientId == clientId) it else it.copy(client = "", promptChars = 0, prefilledChars = 0, cachedTokens = 0) },
+        jobs = status.jobs.filter { scope == null || it.model == scope }
+            .map { if (it.clientId == clientId) it else it.copy(client = "", promptChars = 0, prefilledChars = 0, cachedTokens = 0) },
         // How many tokens a model holds is the size of somebody's conversation: not shown,
         // since the holder is not recorded here (codex review).
         resident = status.resident.filter { scope == null || it.id == scope }.map { it.copy(heldTokens = 0) },
         broken = status.broken.filterKeys { scope == null || it == scope },
-        recent = status.recent.filter { it.clientId == clientId && (scope == null || it.model == scope) },
+        recent = status.recent.filter { it.clientId == clientId && (scope == null || it.model == scope) }.take(RECENT_SHOWN),
     )
 }
 
@@ -93,3 +93,6 @@ internal suspend fun ApplicationCall.statusBody(ctx: ServerContext, client: Clie
         },
     )
 }
+
+/** A caller's own recent requests, as `/v1/execuserve/status` lists them. */
+private const val RECENT_SHOWN = 50

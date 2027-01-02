@@ -23,9 +23,12 @@ class ResponsesTest {
     @Test
     fun toolOnlyMessageHasNullContentAndNoIndexOnCalls() {
         val body = ChatResponses.completion(
-            "id", 1, "m", "", null,
-            listOf(ToolCallOut("call_0", "search", """{"q":"x"}""")),
-            "tool_calls", Usage(10, 5, 3), null,
+            "id",
+            1,
+            "m",
+            listOf(ReplyOut("", "tool_calls", toolCalls = listOf(ToolCallOut("call_0", "search", """{"q":"x"}""")))),
+            Usage(10, 5, 3),
+            null,
         )
         val message = body["choices"]!!.jsonArray[0].jsonObject["message"]!!.jsonObject
         assertEquals(JsonNull, message["content"])

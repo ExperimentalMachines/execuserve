@@ -28,6 +28,7 @@ fun memoryNeed(entry: ModelEntry): Long? = ModelMemory.needFor(entry)
 fun memoryNeed(variant: CatalogVariant): Long? = when {
     variant.npu != null -> variant.npu?.let { NpuMemory.needBytes(it.runner, variant.installBytes) }
     variant.backend == HfCatalog.QNN -> null
+    ModelMemory.isShared(variant.installId) -> ModelMemory.sharedBytes(variant.sizeBytes)
     else -> listOf(variant.installId, variant.repo).firstNotNullOfOrNull { ModelMemory.needBytes(it, variant.context, variant.sizeBytes) }
 }
 
@@ -77,11 +78,13 @@ fun MemoryNeed(need: Long?, qualcomm: Boolean = false) {
  * used while the count is at [limit] or the models together would not fit [budget]; null when
  * it is in memory already or nothing needs to go. A prediction: another app can change it.
  */
-fun evictedBy(entry: ModelEntry, resident: List<ResidentInfo>, installed: List<ModelEntry>, limit: Int, budget: Long?): ResidentInfo? {
+fun evictedBy(entry: ModelEntry, resident: List<ResidentInfo>, installed: List<ModelEntry>, limit: (String) -> Int, budget: Long?): ResidentInfo? {
     if (resident.isEmpty() || resident.any { it.id == entry.id }) return null
     val needs = resident.map { r -> installed.firstOrNull { it.id == r.id }?.let(ModelMemory::needFor) } + ModelMemory.needFor(entry)
     val overBudget = budget != null && (needs.any { it == null } || needs.sumOf { it ?: 0 } > budget)
-    return if (resident.size >= limit || overBudget) resident.minByOrNull { it.lastUsedMs } else null
+    // Where fewer of a kind may stay, only that kind counts, and one of it goes.
+    val sameKind = resident.filter { limit(it.id) <= limit(entry.id) }
+    return (if (sameKind.size >= limit(entry.id)) sameKind else resident.takeIf { overBudget })?.minByOrNull { it.lastUsedMs }
 }
 
 /** What the engine may keep in memory at once on this phone: two thirds of it. */

@@ -66,35 +66,30 @@ data class Timings(
     }
 }
 
+/** One finished reply; a request may ask for several. */
+data class ReplyOut(val content: String, val finishReason: String, val reasoning: String? = null, val toolCalls: List<ToolCallOut> = emptyList())
+
 object ChatResponses {
 
-    fun completion(
-        id: String,
-        created: Long,
-        model: String,
-        content: String,
-        reasoning: String?,
-        toolCalls: List<ToolCallOut>,
-        finishReason: String,
-        usage: Usage,
-        timings: Timings?,
-    ): JsonObject = buildJsonObject {
+    fun completion(id: String, created: Long, model: String, replies: List<ReplyOut>, usage: Usage, timings: Timings?): JsonObject = buildJsonObject {
         put("id", id)
         put("object", "chat.completion")
         put("created", created)
         put("model", model)
         putJsonArray("choices") {
-            addJsonObject {
-                put("index", 0)
-                putJsonObject("message") {
-                    put("role", "assistant")
-                    // OpenAI's own shape: content is null, not empty, when the turn only calls tools.
-                    if (toolCalls.isNotEmpty() && content.isEmpty()) put("content", JsonNull) else put("content", content)
-                    if (!reasoning.isNullOrEmpty()) put("reasoning_content", reasoning)
-                    if (toolCalls.isNotEmpty()) put("tool_calls", toolCallsJson(toolCalls, withIndex = false))
+            replies.forEachIndexed { index, reply ->
+                addJsonObject {
+                    put("index", index)
+                    putJsonObject("message") {
+                        put("role", "assistant")
+                        // OpenAI's own shape: content is null, not empty, when the turn only calls tools.
+                        if (reply.toolCalls.isNotEmpty() && reply.content.isEmpty()) put("content", JsonNull) else put("content", reply.content)
+                        if (!reply.reasoning.isNullOrEmpty()) put("reasoning_content", reply.reasoning)
+                        if (reply.toolCalls.isNotEmpty()) put("tool_calls", toolCallsJson(reply.toolCalls, withIndex = false))
+                    }
+                    put("logprobs", JsonNull)
+                    put("finish_reason", reply.finishReason)
                 }
-                put("logprobs", JsonNull)
-                put("finish_reason", finishReason)
             }
         }
         put("usage", usage.toJson())
@@ -122,14 +117,15 @@ object ChatResponses {
         }
     }
 
-    fun chunk(id: String, created: Long, model: String, delta: JsonObject, finishReason: String? = null): JsonObject = buildJsonObject {
+    /** @param index which of the replies asked for this is a piece of. */
+    fun chunk(id: String, created: Long, model: String, delta: JsonObject, finishReason: String? = null, index: Int = 0): JsonObject = buildJsonObject {
         put("id", id)
         put("object", "chat.completion.chunk")
         put("created", created)
         put("model", model)
         putJsonArray("choices") {
             addJsonObject {
-                put("index", 0)
+                put("index", index)
                 put("delta", delta)
                 put("logprobs", JsonNull)
                 put("finish_reason", finishReason)
@@ -188,23 +184,22 @@ object ChatResponses {
 
 object CompletionResponses {
 
-    fun completion(id: String, created: Long, model: String, text: String, finishReason: String, usage: Usage, timings: Timings?): JsonObject =
-        buildJsonObject {
-            put("id", id)
-            put("object", "text_completion")
-            put("created", created)
-            put("model", model)
-            putJsonArray("choices") { addJsonObject { choice(text, finishReason) } }
-            put("usage", usage.toJson())
-            timings?.let { put("timings", it.toJson()) }
-        }
-
-    fun chunk(id: String, created: Long, model: String, text: String, finishReason: String?): JsonObject = buildJsonObject {
+    fun completion(id: String, created: Long, model: String, replies: List<ReplyOut>, usage: Usage, timings: Timings?): JsonObject = buildJsonObject {
         put("id", id)
         put("object", "text_completion")
         put("created", created)
         put("model", model)
-        putJsonArray("choices") { addJsonObject { choice(text, finishReason) } }
+        putJsonArray("choices") { replies.forEachIndexed { index, reply -> addJsonObject { choice(index, reply.content, reply.finishReason) } } }
+        put("usage", usage.toJson())
+        timings?.let { put("timings", it.toJson()) }
+    }
+
+    fun chunk(id: String, created: Long, model: String, text: String, finishReason: String?, index: Int = 0): JsonObject = buildJsonObject {
+        put("id", id)
+        put("object", "text_completion")
+        put("created", created)
+        put("model", model)
+        putJsonArray("choices") { addJsonObject { choice(index, text, finishReason) } }
     }
 
     fun usageChunk(id: String, created: Long, model: String, usage: Usage): JsonObject = buildJsonObject {
@@ -216,9 +211,9 @@ object CompletionResponses {
         put("usage", usage.toJson())
     }
 
-    private fun kotlinx.serialization.json.JsonObjectBuilder.choice(text: String, finishReason: String?) {
+    private fun kotlinx.serialization.json.JsonObjectBuilder.choice(index: Int, text: String, finishReason: String?) {
         put("text", text)
-        put("index", 0)
+        put("index", index)
         put("logprobs", JsonNull)
         put("finish_reason", finishReason)
     }

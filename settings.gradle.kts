@@ -43,4 +43,5 @@ include(":android:app")
 
 // The same server on a desktop JVM, over a scripted runtime.
 include(":jvm:testing")
+include(":jvm:shared-step")
 include(":jvm:devserver")

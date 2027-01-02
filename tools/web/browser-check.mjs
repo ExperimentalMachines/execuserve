@@ -326,6 +326,24 @@ try {
   await finished();
   assert.equal(await streamingBody.locator('strong').first().innerText(), 'Terra'); checks++;
   await restoreStreams();
+  // Behind many others a reply takes longer than five minutes. Only a phone that sends nothing
+  // for so long, not even that it is working, is given up on. Here the five minutes are 900 ms.
+  await page.evaluate(() => {
+    const original = window.setTimeout;
+    window.__restoreTimers = () => { window.setTimeout = original; };
+    window.setTimeout = (call, delay, ...rest) => original(call, delay === 300000 ? 900 : delay, ...rest);
+  });
+  await newConversation();
+  const working = at => ({ at, chunk: { choices: [] } });
+  await installStreams([{ events: [working(500), working(1000), working(1500), { at: 2000, chunk: { choices: [{ delta: { content: 'My turn at last.' }, finish_reason: 'stop' }] } }], end: 2100 }]);
+  await sendPrompt('Wait for my turn'); await finished();
+  assert.equal(await page.locator('.message.assistant .message-body').last().innerText(), 'My turn at last.'); checks++;
+  await restoreStreams();
+  await newConversation();
+  await installStreams([{ events: [], end: 5000 }]);
+  await sendPrompt('Is anyone there'); await finished();
+  assert((await page.locator('body').innerText()).includes('sent nothing for five minutes')); checks++;
+  await restoreStreams(); await page.evaluate(() => window.__restoreTimers());
   assert.deepEqual(errors, []);
   console.log(`PASS: ${checks} ${browserName} browser checks; artifacts: ${output}`);
 } finally { await browser.close(); }

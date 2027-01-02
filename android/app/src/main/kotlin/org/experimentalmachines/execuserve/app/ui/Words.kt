@@ -48,8 +48,8 @@ val Heat.words: Int get() = when (this) {
     Heat.COOL -> R.string.heat_cool
     Heat.WARM -> R.string.heat_warm
     Heat.HOT -> R.string.heat_hot
+    Heat.VERY_HOT -> R.string.heat_very_hot
     Heat.TOO_HOT -> R.string.heat_too_hot
-    Heat.CRITICAL -> R.string.heat_critical
 }
 
 @get:StringRes

@@ -294,8 +294,11 @@ private fun laneLine(status: EngineStatus?, installed: List<ModelEntry>): String
         val id = status.loading ?: status.running?.model
         stringResource(R.string.host_activity_loading, id?.let { inlineName(it, installed) }.orEmpty())
     }
-    LaneState.PREFILLING -> stringResource(R.string.host_activity_reading, clientName(status.running?.client))
-    LaneState.GENERATING -> stringResource(R.string.host_activity_writing, clientName(status.running?.client))
+    LaneState.PREFILLING, LaneState.GENERATING -> when {
+        status.jobs.size > 1 -> pluralStringResource(R.plurals.host_activity_serving, status.jobs.size, status.jobs.size)
+        status.lane == LaneState.PREFILLING -> stringResource(R.string.host_activity_reading, clientName(status.running?.client))
+        else -> stringResource(R.string.host_activity_writing, clientName(status.running?.client))
+    }
     else -> stringResource(R.string.host_activity_ready)
 }
 
@@ -314,7 +317,9 @@ private fun HostedModel(
     val loaded = status?.resident?.any { it.id == entry.id } == true
     val loading = status?.lane == LaneState.LOADING && status.loading == entry.id
     // A request waiting for its model to load is still a request: it keeps its Cancel.
-    val job = status?.running?.takeIf { it.model == entry.id }
+    val jobs = status?.jobs.orEmpty().filter { it.model == entry.id }
+    // With several at once the card follows the one that has been answered the longest.
+    val job = jobs.minByOrNull { it.startedAtMs }
     val broken = status?.broken?.get(entry.id)
     var details by rememberSaveable(entry.id) { mutableStateOf(false) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -329,7 +334,8 @@ private fun HostedModel(
             }
         }
     }
-    val (state, tone) = modelState(broken != null, loading, job, status?.lane, loaded, now)
+    val (one, tone) = modelState(broken != null, loading, job, status?.lane, loaded, now)
+    val state = if (jobs.size > 1) pluralStringResource(R.plurals.host_activity_serving, jobs.size, jobs.size) else one
     Panel {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             LabMark(model, entry.lab, 32.dp)
@@ -343,7 +349,7 @@ private fun HostedModel(
             Dot(tone.color, 8.dp)
             Text(state, style = MaterialTheme.typography.labelLarge, color = tone.color)
         }
-        if (job != null || loading) Progress(job, status.lane, tone.color)
+        if (job != null || loading) Progress(job, status?.lane, tone.color)
         // The speed of a model that cannot load says nothing a person can use.
         if (broken == null) Rates(job, status?.lane, last, now)
         if (broken != null) Text(broken, style = MaterialTheme.typography.bodySmall, color = LocalTones.current.failed.color)
@@ -792,9 +798,8 @@ private fun MemorySheet(installed: List<ModelEntry>, settings: HostSettings, run
             verticalArrangement = Arrangement.spacedBy(Dimens.row),
         ) {
             Text(stringResource(R.string.memory_title), style = MaterialTheme.typography.titleLarge)
-            // Said before the choice, not after it: more than one model means Automatic threads.
             SwitchRow(stringResource(R.string.memory_several), stringResource(R.string.memory_several_note), settings.memoryLimit > 1) { on ->
-                model.update { it.copy(maxResidentModels = if (on) Choices.RESIDENT_MODELS.last else 1, threads = if (on) 0 else it.threads) }
+                model.update { it.copy(maxResidentModels = if (on) Choices.RESIDENT_MODELS.last else 1) }
             }
             Note(stringResource(R.string.memory_threads_note))
             MenuRow(
@@ -810,21 +815,22 @@ private fun MemorySheet(installed: List<ModelEntry>, settings: HostSettings, run
             // Every saved choice, in the order startup takes them, then the rest; the limit only
             // decides which of the chosen load, and says so beside the ones that will not.
             val order = settings.startupOrder { id -> installed.firstOrNull { it.id == id }?.id }
+            val starting = settings.startupModels { id -> installed.firstOrNull { it.id == id }?.id }
             val shown = order.mapNotNull { id -> installed.firstOrNull { it.id == id } } + installed.byModelAndWindow().filter { it.id !in order }
             val names = BuildName.of(installed.map { it.id })
             shown.forEach { entry ->
-                val position = order.indexOf(entry.id)
+                val chosen = entry.id in order
                 SwitchRow(
                     names.getValue(entry.id).model,
-                    if (position >= settings.memoryLimit) {
-                        stringResource(
+                    when {
+                        !chosen || entry.id in starting -> buildWords(entry, names).ifEmpty { null }
+                        settings.memoryLimitFor(entry.id) < settings.memoryLimit -> stringResource(R.string.memory_start_threads)
+                        else -> stringResource(
                             R.string.memory_start_over,
                             pluralStringResource(R.plurals.memory_models, settings.memoryLimit, settings.memoryLimit),
                         )
-                    } else {
-                        buildWords(entry, names).ifEmpty { null }
                     },
-                    position >= 0,
+                    chosen,
                 ) { on ->
                     model.update {
                         it.copy(

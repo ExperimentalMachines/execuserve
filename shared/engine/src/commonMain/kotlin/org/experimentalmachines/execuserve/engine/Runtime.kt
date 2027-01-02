@@ -74,7 +74,7 @@ interface LlmRuntime {
      * entry's chat-template family (`lfm2.5`, ...) when it has one: catalog installs name every
      * file `model.pte`, so the file name alone cannot say what the model is.
      */
-    fun open(files: ModelFiles, facts: ModelFacts, family: String?): LlmSession
+    fun open(files: ModelFiles, facts: ModelFacts, family: String?): ModelSession
 
     /**
      * CPU threads for models opened from now on; 0 leaves the choice to the runtime. A
@@ -86,16 +86,94 @@ interface LlmRuntime {
 
     /** The threads the runtime computes with now, when it can say; null when it cannot. */
     fun activeThreads(): Int? = null
+
+    /** Memory the system could still give before it counts itself as short, below zero when it is; null when it cannot say. */
+    fun spareBytes(): Long? = null
+}
+
+/** A model in memory: a [SharedSession] that serves many conversations at once, or an [LlmSession] that holds one. */
+sealed interface ModelSession : AutoCloseable
+
+/**
+ * A model that advances any number of conversations in one forward pass.
+ *
+ * It keeps no conversation of its own. What a conversation has read lives in pages of
+ * [pageTokens] tokens, and in a state for models that also remember their last inputs; every
+ * [step] is told which pages and state belong to which tokens. Who gets a step, what is kept
+ * and what is shared is the engine's business ([PagePool], [SharedBatch]), so all of it can be
+ * tested without a model. Not thread-safe: called only from the compute lane.
+ */
+interface SharedSession : ModelSession {
+    val pageTokens: Int
+    val pageBytes: Long
+
+    /** The size of one state, or zero for a model whose pages are all it remembers. */
+    val stateBytes: Long
+
+    /** The most tokens, and the most next tokens, one [step] can compute. */
+    val maxStepTokens: Int
+    val maxStepPicks: Int
+
+    /** Tokens that end a text, whatever the chat template says. */
+    val endTokens: Set<Int>
+
+    /** [text] as tokens, special tokens recognised, nothing added. */
+    fun encode(text: String): IntArray
+
+    /** What [token] adds to a text after [previous], in bytes: a character may span several tokens. */
+    fun decode(previous: Int, token: Int): ByteArray
+
+    fun newPage(): Int
+
+    fun freePage(page: Int)
+
+    /** A state that has seen nothing. */
+    fun newState(): Int
+
+    fun copyState(from: Int, to: Int)
+
+    fun freeState(state: Int)
+
+    /**
+     * Computes every run in one pass and returns the next token of each run that has a [StepRun.pick], in order, or
+     * [NOT_A_NUMBER] for one whose result is none. Throws only when the whole step went wrong.
+     */
+    fun step(runs: List<StepRun>): IntArray
+
+    companion object {
+        const val NOT_A_NUMBER = -1
+    }
 }
 
 /**
- * One loaded model: one KV cache, one sequence.
+ * Consecutive tokens of one conversation in a step.
+ *
+ * @property position of the first of [tokens]; [pages] cover everything before it and all of them.
+ * @property state the conversation's own, moved on by the step; -1 when the model has none.
+ * @property keepAfter how many of [tokens] to have read when the state is copied to [keepIn]; 0 for no copy.
+ */
+class StepRun(
+    val tokens: IntArray,
+    val position: Int,
+    val pages: IntArray,
+    val state: Int = -1,
+    val pick: Pick? = null,
+    val keepAfter: Int = 0,
+    val keepIn: Int = -1,
+)
+
+/** How to choose the token after a run. [coin] is uniform in [0, 1), so that the choice does not depend on who shares the step. */
+class Pick(val temperature: Float, val coin: Float)
+
+/**
+ * One loaded model: one KV cache, one sequence. Exports made for the ExecuTorch runner, and
+ * every GPU and NPU build, are of this kind.
  *
  * Not thread-safe, and never called from more than one thread at a time: the engine calls
  * it only from its compute lane. [stop] is called only from inside [generate]'s callback,
  * on that same lane, so it can only ever reach the generation that is running.
  */
-interface LlmSession : AutoCloseable {
+interface LlmSession : ModelSession {
 
     /** Appends [text] at the current position without generating. Not interruptible. */
     fun prefill(text: String)

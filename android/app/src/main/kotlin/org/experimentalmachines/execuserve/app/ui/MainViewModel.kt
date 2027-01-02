@@ -220,7 +220,7 @@ class MainViewModel(private val app: Application) : AndroidViewModel(app) {
      * cancelled on the server first (so Requests says Cancelled), then the connection closes.
      */
     fun stopChat() {
-        val running = status.value?.running?.takeIf { it.client == CONSOLE_KEY }
+        val running = status.value?.jobs?.firstOrNull { it.client == CONSOLE_KEY }
         val call = chatCall
         viewModelScope.launch {
             running?.let { graph.host.cancel(it.id) }

@@ -124,7 +124,7 @@ private fun prometheus(ctx: ServerContext): String = buildString {
     metric("tokens_predicted_seconds_total", "counter", "Time spent generating after the first token.", listOf("" to totals.decodeMs / MS))
     metric("model_loads_total", "counter", "Models opened for a request.", listOf("" to totals.loads))
     metric("model_load_seconds_total", "counter", "Time spent opening models.", listOf("" to totals.loadMs / MS))
-    metric("requests_processing", "gauge", "Requests on the compute lane now.", listOf("" to if (status.running != null) 1 else 0))
+    metric("requests_processing", "gauge", "Requests on the compute lane now.", listOf("" to status.jobs.size))
     metric("requests_deferred", "gauge", "Requests waiting for the lane.", listOf("" to status.queued))
     metric("models_loaded", "gauge", "Models open now.", listOf("" to status.resident.size))
     ctx.threads()?.let { metric("threads", "gauge", "CPU threads the runtime computes with.", listOf("" to it)) }

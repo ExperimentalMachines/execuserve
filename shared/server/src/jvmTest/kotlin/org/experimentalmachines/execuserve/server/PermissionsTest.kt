@@ -157,7 +157,7 @@ class PermissionsTest {
                 assertEquals("model_not_permitted", reply.code())
             }
         }
-        assertEquals(listOf("alpha"), engine.resident(), "only its own model was loaded, by pushing out the other")
+        assertEquals(setOf("alpha", "vendor/beta"), engine.resident().toSet(), "only its own model was loaded, and the other stayed")
     }
 
     @Test

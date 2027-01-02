@@ -31,5 +31,6 @@
     <string name="clients_title">Tablet time by client</string>
     <string name="search_fits">Fits this tablet</string>
     <string name="key_time">Tablet time</string>
+    <string name="settings_request_timeout">Tablet time for one request</string>
     <string name="key_time_note">How long it may keep this tablet busy.</string>
 </resources>

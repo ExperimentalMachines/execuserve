@@ -88,8 +88,8 @@
     <string name="heat_cool">Cool</string>
     <string name="heat_warm">Warm</string>
     <string name="heat_hot">Hot</string>
+    <string name="heat_very_hot">Very hot</string>
     <string name="heat_too_hot">Too hot</string>
-    <string name="heat_critical">Critical</string>
 
     <!-- Shared labels -->
 
@@ -236,7 +236,7 @@
     <string name="settings_keep_reasoning">Reuse earlier reasoning</string>
     <string name="settings_keep_reasoning_note">Faster follow-ups. The model re-reads its old thinking.</string>
     <string name="settings_threads">CPU threads</string>
-    <string name="settings_threads_now">%1$d in use now</string>
+    <string name="settings_threads_now">Uses up to %1$d</string>
     <string name="settings_threads_idle">Shown once a model loads</string>
     <string name="threads_auto">Automatic</string>
     <string name="settings_threads_note">Changing it unloads the models in memory.</string>
@@ -264,7 +264,7 @@
     <string name="settings_max_queued">Requests waiting, at most</string>
     <string name="settings_max_per_client">Per client, at most</string>
     <string name="settings_queue_timeout">Longest wait in the queue</string>
-    <string name="settings_request_timeout">Longest request</string>
+    <string name="settings_request_timeout">Phone time for one request</string>
     <string name="unit_seconds">s</string>
     <string name="settings_advanced">Advanced</string>
     <string name="settings_advanced_summary">Host names, web apps, starting from other apps</string>
@@ -412,7 +412,7 @@
     <string name="chat_manage_models_note">Download or remove models in the Library</string>
     <string name="stat_rate">%1$s tok/s</string>
     <string name="chat_phase_loading">Loading the model into memory…</string>
-    <string name="chat_phase_queued">Waiting for another request to finish…</string>
+    <string name="chat_phase_queued">Waiting for a turn…</string>
     <string name="chat_stopped">Stopped</string>
     <string name="chat_no_reply">No reply: the model couldn\'t load.</string>
     <string name="chat_http_error">%2$s (%1$d)</string>

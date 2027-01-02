@@ -44,6 +44,8 @@ object Describe {
     private fun laneLine(context: Context, status: EngineStatus): String {
         val running = status.running
         val client = if (running?.client == CONSOLE_KEY) context.getString(R.string.client_chat) else running?.client.orEmpty()
+        val several = status.jobs.size
+        if (several > 1) return context.resources.getQuantityString(R.plurals.host_activity_serving, several, several)
         return when (status.lane) {
             LaneState.IDLE -> ready(context, status)
             LaneState.LOADING -> context.getString(

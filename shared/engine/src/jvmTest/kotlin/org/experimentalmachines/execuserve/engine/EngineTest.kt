@@ -35,7 +35,8 @@ class EngineTest {
     private val lane = laneExecutor.asCoroutineDispatcher()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val env = MutableStateFlow(Environment())
-    private var wedgedCalls = 0
+
+    @Volatile private var wedgedCalls = 0
 
     @AfterTest
     fun tearDown() {
@@ -387,7 +388,7 @@ class EngineTest {
         val engine = engine(
             runtime,
             models = listOf(model("a"), model("b")),
-            config = EngineConfig(maxAffinityWaitMs = 0, maxPerClient = 10),
+            config = EngineConfig(maxAffinityWaitMs = 0, maxPerClient = 10, maxResidentModels = 1),
         )
         val first = engine.submit(chat(user("1"), model = "a"))
         engine.status.first { it.running != null }
@@ -464,16 +465,16 @@ class EngineTest {
         try {
             val prefill = engine.status.first { it.lane == LaneState.PREFILLING }
             assertTrue(prefill.running!!.prefillStartedAtMs > 0)
-            assertTrue(prefill.running.promptChars > 0)
-            assertEquals(0, prefill.running.firstTokenAtMs)
+            assertTrue(prefill.running!!.promptChars > 0)
+            assertEquals(0, prefill.running!!.firstTokenAtMs)
             // The fake enters generate(), then waits before emitting its first token.
             while (runtime.log.none { it.startsWith("generate ") }) delay(5)
             assertEquals(LaneState.PREFILLING, engine.status.value.lane)
             gate.countDown()
             val decoding = engine.status.first { it.lane == LaneState.GENERATING }
             assertTrue(decoding.running!!.firstTokenAtMs > 0)
-            assertEquals(decoding.running.promptChars, decoding.running.prefilledChars)
-            assertTrue(decoding.running.prefillElapsedMs(Long.MAX_VALUE) < Long.MAX_VALUE / 2)
+            assertEquals(decoding.running!!.promptChars, decoding.running!!.prefilledChars)
+            assertTrue(decoding.running!!.prefillElapsedMs(Long.MAX_VALUE) < Long.MAX_VALUE / 2)
             assertIs<JobEvent.Finished>(job.collect().end)
         } finally {
             gate.countDown()
@@ -546,28 +547,33 @@ class EngineTest {
         runtime.hang = gate
         val engine = engine(runtime, config = EngineConfig(wedgeGraceMs = 300))
         val job = engine.submit(chat(user("go")))
-        engine.status.first { it.running != null }
+        while (!runtime.hanging) delay(1)
         job.cancel(FailureKind.CLIENT_GONE)
         engine.status.first { it.lane == LaneState.WEDGED }
+        while (wedgedCalls == 0) delay(1)
         assertEquals(1, wedgedCalls)
         assertFailsWith<Refusal.Unavailable> { engine.submit(chat(user("next"), client = "c2")) }
         gate.countDown()
     }
 
     @Test
-    fun aHotPhoneRefusesNewWorkAndACriticalOneCancelsTheCurrent() = test {
+    fun aVeryHotPhoneGoesOnAndACriticallyHotOneRefusesNewWorkAndCancelsWhatCannotPause() = test {
         val runtime = FakeRuntime(reply = { List(1_000) { " t$it" } })
         runtime.tokenDelayMs = 5
         val engine = engine(runtime)
         val job = engine.submit(chat(user("go")))
-        engine.status.first { it.running != null }
+        while (runtime.log.none { it.startsWith("generate ") }) delay(1)
         env.value = Environment(thermal = ThermalLevel.SEVERE)
-        engine.status.first { it.admission == Admission.PAUSED_THERMAL }
-        assertFailsWith<Refusal.Paused> { engine.submit(chat(user("more"), client = "c2")) }
+        val waiting = engine.submit(chat(user("more"), client = "c2", maxTokens = 3))
         env.value = Environment(thermal = ThermalLevel.CRITICAL)
         assertEquals(FailureKind.OVERHEATED, job.collect().failure.kind)
+        engine.status.first { it.admission == Admission.PAUSED_THERMAL }
+        assertFailsWith<Refusal.Paused> { engine.submit(chat(user("more"), client = "c3")) }
+        delay(100)
+        assertEquals(1, runtime.log.count { it.startsWith("generate ") }, "one that waited was started on a phone too hot to serve")
         env.value = Environment()
         engine.status.first { it.admission == Admission.OPEN }
+        waiting.collect().result
     }
 
     @Test

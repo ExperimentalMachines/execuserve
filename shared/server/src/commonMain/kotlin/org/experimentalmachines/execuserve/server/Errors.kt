@@ -55,6 +55,15 @@ private fun outOfTime(message: String, retryAfterMs: Long): ApiError {
 
 internal fun usageOf(result: GenerationResult) = Usage(result.promptTokens, result.completionTokens, result.cachedTokens)
 
+/** What the replies to one request cost: a prompt counts once, however many ([n]) replies were written to it, as with OpenAI. */
+internal fun usageOf(results: List<GenerationResult>, n: Int): Usage {
+    val prompts = results.chunked(n).map { it.first() }
+    return Usage(prompts.sumOf { it.promptTokens }, results.sumOf { it.completionTokens }, prompts.sumOf { it.cachedTokens })
+}
+
+/** Speeds are of one reply; those of several, written at the same time, do not add up to one. */
+internal fun timingsOf(results: List<GenerationResult>): Timings? = results.singleOrNull()?.let(::timingsOf)
+
 internal fun timingsOf(result: GenerationResult) = Timings(
     queueMs = result.timings.queueMs,
     loadMs = result.timings.loadMs,

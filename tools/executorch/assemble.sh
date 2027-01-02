@@ -2,11 +2,14 @@
 # Packages the libraries build_libs.py produced as the Maven artifact the app resolves
 # (gradle/libs.versions.toml: org.experimentalmachines.executorch:executorch-android).
 #
-#   tools/executorch/assemble.sh <dir holding arm64-v8a/libexecutorch.so and libqnn_executorch_backend.so> \
+#   tools/executorch/assemble.sh <dir holding arm64-v8a/libexecutorch.so, libqnn_executorch_backend.so and libexecuserve_shared.so> \
 #       [<dir holding arm64-v8a/libexecutorch_pd_jni.so, libneuron_backend.so, libneuron_buffer_allocator.so>]
 #
 # The second directory is build_mediatek.py's output: MediaTek's NPU runtime, a separate
 # library the app loads only on a phone whose NeuroPilot adapter loads.
+#
+# libexecuserve_shared.so is the app's own (android/executorch/src/main/cpp) and goes to that module's
+# jniLibs, not into the AAR, so that the app never ships one built against another ExecuTorch.
 #
 # The Java and Kotlin API is unchanged by the patches, so the classes, the x86_64 libraries (for
 # the emulator, CPU and GPU only) and the POM's dependencies come from ExecuTorch's published
@@ -51,6 +54,10 @@ if [ -n "$MTK_LIBS" ]; then
     cp "$MTK_LIBS/arm64-v8a/$lib" "$WORK/aar/jni/arm64-v8a/$lib"
   done
 fi
+SHARED="$LIBS/arm64-v8a/libexecuserve_shared.so"
+[ -f "$SHARED" ] || { echo "missing $SHARED" >&2; exit 1; }
+install -d "$ROOT/android/executorch/src/main/jniLibs/arm64-v8a"
+install -m 755 "$SHARED" "$ROOT/android/executorch/src/main/jniLibs/arm64-v8a/"
 mkdir -p "$DEST"
 # A fresh archive, moved into place: zip into an existing one would keep entries this build
 # no longer has (the MediaTek libraries of an earlier run, say).

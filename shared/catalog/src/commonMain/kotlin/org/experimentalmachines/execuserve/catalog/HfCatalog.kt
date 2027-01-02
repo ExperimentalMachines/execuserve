@@ -150,6 +150,14 @@ object HfCatalog {
      */
     const val NEUROPILOT = "mtk"
 
+    /**
+     * CPU builds that serve many requests in one step (`…-shared-…`, ModelMemory.isShared): no
+     * window, one file for all. A folder of their own, because the versions of this app before
+     * 0.2.0 cannot run them and list only the folders they know; its `config.json` still says
+     * `xnnpack`.
+     */
+    const val SHARED = "shared"
+
     /** The Hub's host and base URL: the only place either is written. */
     const val HUB_HOST = "huggingface.co"
     const val HUB = "https://$HUB_HOST"

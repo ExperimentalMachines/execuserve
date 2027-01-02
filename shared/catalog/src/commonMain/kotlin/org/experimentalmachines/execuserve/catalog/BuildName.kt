@@ -1,5 +1,7 @@
 package org.experimentalmachines.execuserve.catalog
 
+import org.experimentalmachines.execuserve.engine.ModelMemory
+
 /**
  * An export's id read as a person would say it: `gemma-3-1b-it-q8kv-8da4w-gptq-32k` is the
  * model `gemma-3-1b-it`, built with a 32k window and an 8-bit cache. The screens show [model]
@@ -8,13 +10,21 @@ package org.experimentalmachines.execuserve.catalog
  * @property window the context window in tokens, when the name says it.
  * @property eightBitCache whether the KV cache holds 8-bit values; null when the name does not say.
  * @property backend [HfCatalog.VULKAN], [HfCatalog.QNN] or [HfCatalog.NEUROPILOT]; null for a CPU build.
+ * @property shared whether one file serves many requests together, at any window.
  * @property rest the id's own words for the build, only where it would otherwise read like another one.
  */
-data class BuildName(val model: String, val window: Int?, val eightBitCache: Boolean?, val backend: String?, val rest: String? = null) {
+data class BuildName(
+    val model: String,
+    val window: Int?,
+    val eightBitCache: Boolean?,
+    val backend: String?,
+    val rest: String? = null,
+    val shared: Boolean = false,
+) {
     companion object {
         // Where an id stops naming the model and starts describing the build.
         private val TRAIT = Regex(
-            "[-_](q8kv|f32kv|8da4w|8da8w|4w|8w|a16w\\d+|fp32|fp16|bf16|q4|int4|int8|gptq|hybrid|kv|xnnpack|vulkan|qnn|neuropilot|\\d+k)(?=[-_]|$)",
+            "[-_](shared|q8kv|f32kv|8da4w|8da8w|4w|8w|a16w\\d+|fp32|fp16|bf16|q4|int4|int8|gptq|hybrid|kv|xnnpack|vulkan|qnn|neuropilot|\\d+k)(?=[-_]|$)",
         )
         private val WINDOW = Regex("[-_](\\d+)k$")
         private const val TOKENS_PER_K = 1024
@@ -36,6 +46,7 @@ data class BuildName(val model: String, val window: Int?, val eightBitCache: Boo
                     null
                 },
                 backend = BACKENDS.entries.firstOrNull { it.key in build }?.value,
+                shared = ModelMemory.isShared(build),
             )
         }
 

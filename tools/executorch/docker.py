@@ -62,6 +62,7 @@ ENV PATH=/opt/vulkansdk/{libs.VULKAN_SDK}/x86_64/bin:/usr/local/bin:/usr/bin:/bi
 COPY executorch /root/tools
 COPY executorch/patch_qnn.py /root/patch_qnn.py
 COPY executorch/mediatek /root/mediatek
+COPY shared_step /root/shared_step
 COPY run.sh /root/run.sh
 """
 
@@ -69,6 +70,8 @@ COPY run.sh /root/run.sh
 def context(out: pathlib.Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     shutil.copytree(HERE, out / "executorch", dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.rmtree(out / "shared_step", ignore_errors=True)
+    shutil.copytree(HERE / "../../android/executorch/src/main/cpp", out / "shared_step")
     (out / "Dockerfile").write_text(dockerfile())
     (out / "run.sh").write_text(RUN_SH)
     (out / "run.sh").chmod(0o755)

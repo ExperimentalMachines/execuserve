@@ -42,6 +42,7 @@
     <string name="memory_title">Memory and startup</string>
     <string name="memory_start_note">In this order. Others load when a request needs them.</string>
     <string name="memory_start_note_running">From the next start, in this order. Others load when needed.</string>
+    <string name="memory_start_threads">Won\'t load at start: needs Automatic CPU threads</string>
     <string name="memory_start_over">Won\'t load at start: %1$s at most in memory at once</string>
     <plurals name="host_models_value">
         <item quantity="one">%1$d installed · %2$d in memory</item>
@@ -50,6 +51,10 @@
     <plurals name="memory_models">
         <item quantity="one">%1$d model</item>
         <item quantity="other">%1$d models</item>
+    </plurals>
+    <plurals name="host_activity_serving">
+        <item quantity="one">Answering %d request</item>
+        <item quantity="other">Answering %d requests at once</item>
     </plurals>
     <plurals name="host_activity_waiting">
         <item quantity="one">%1$s · %2$d waiting</item>
@@ -106,9 +111,11 @@
     <string name="pair_camera_starting">Starting the camera…</string>
     <string name="pair_camera_failed">The camera did not start. Type the code the browser shows instead.</string>
     <string name="build_weights">%1$d-bit weights</string>
+    <string name="build_shared">many clients at once</string>
+    <string name="build_any_context">Flexible context length</string>
     <string name="build_cache_8">8-bit cache</string>
     <string name="build_cache_32">32-bit cache</string>
     <string name="build_inline">%1$s (%2$s)</string>
     <string name="memory_several">Keep several models in memory</string>
-    <string name="memory_several_note">Faster switching between models. Uses Automatic CPU threads.</string>
+    <string name="memory_several_note">Faster switching between models. Some models need Automatic CPU threads for it.</string>
 </resources>
