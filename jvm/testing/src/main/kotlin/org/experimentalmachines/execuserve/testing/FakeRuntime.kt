@@ -56,6 +56,9 @@ class FakeRuntime(
     /** When set, generate blocks on this before producing anything: a wedged native call. */
     @Volatile var hang: CountDownLatch? = null
 
+    /** Whether a native call is held by [hang] now. */
+    @Volatile var hanging = false
+
     override fun tokenizerAddsBos(files: ModelFiles): Boolean = true
 
     override fun unusable(files: ModelFiles): String? = damaged[files.model]
@@ -100,7 +103,11 @@ class FakeRuntime(
             held.append(text)
             if (saysPosition) promptEnd = held.length
             pause(text.length)
-            hang?.await(1, TimeUnit.MINUTES)
+            hang?.let {
+                hanging = true
+                it.await(1, TimeUnit.MINUTES)
+                hanging = false
+            }
             stopRequested = false
             var produced = 0
             for (fragment in reply(held.toString())) {

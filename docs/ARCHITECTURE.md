@@ -144,8 +144,8 @@ Three runtime facts shape everything above it, all measured in OpenWeights:
 
 ExecuTorch's Android XNNPACK binding uses one process-wide thread pool. The pinned
 pthreadpool API serializes concurrent calls to the same pool; adding generation threads
-would not create independent parallel CPU compute. These exports also use batch size one.
-Latency, throughput and thermal effects of another scheduler would need device measurements.
+would not create independent parallel CPU compute. What makes many requests faster is one larger
+step, not more threads (see the shared models below).
 
 ExecuServe therefore keeps one **compute lane**: a single coroutine on a single-parallelism
 dispatcher that owns every call into every runtime. Loading, unloading, prefilling,
@@ -153,18 +153,26 @@ generating and resetting are all jobs on that lane. Nothing else touches a sessi
 removes every data race on the runtime and on the cache record by construction rather
 than by locking.
 
-A model is **resident** when it is loaded, mapped and holding its own KV cache. The default
-is one resident; "Keep several models in memory" on Hosting raises it to three. With automatic CPU threads, the
+What the lane does depends on the export. A **shared** model (its name has `shared` in it) serves
+many requests in every step; [Serving many users at once](many-users.md) describes that path. Any
+other export, GPU and NPU builds included, holds one conversation, and its requests run one after
+another as described below. Both kinds share the queue, the limits and the lane, a step or a
+reply each in turn.
+
+A model is **resident** when it is loaded and mapped, with its KV cache if it holds one conversation. The default
+is to keep up to three while nobody uses them, as far as the phone has memory for them; "Keep several models in memory"
+on Hosting lowers it to one. Models that serve many are not counted
+while they do: two are served at once whenever both fit ([many users](many-users.md)). With automatic CPU threads, the
 Android adapter preserves a fixed process-wide pool so several models can remain resident.
-A custom thread count limits residency to one. Each model retains its own client-owned
+A custom thread count limits those that hold one conversation to one; the others have threads of their own. Each model retains its own client-owned
 sequence cache and reply ledger. All model URLs share the same listener, queue and limits.
 
 The configured count is a ceiling, not a prediction that those models fit in RAM. Weights,
 KV caches and native workspaces all consume memory. Android's low-memory signal reduces the
 safe ceiling to one; idle extras close only on the lane, including after an active request.
 Critical memory callbacks release residents through that same lane. Merely hiding the
-console to open another client does not evict models. Residency avoids model reloads;
-generation still runs one request at a time.
+console to open another client does not evict models. Residency avoids model reloads; the
+models take turns, a step each when they are shared and a whole reply when they are not.
 
 `ModelMemory` estimates what a model needs: its file, its KV cache (one byte a value for the
 `q8kv` exports, four for `f32kv`) and the runtime's working space. When the models in memory
@@ -184,17 +192,21 @@ HTTP ─▶ parse + validate ─▶ authorize ─▶ admit ─▶ queue ─▶ l
                                                      └─ expire   deadline, stop, unload
 ```
 
-1. **Validate before admitting.** Unknown model, unsupported parameters (`n>1`,
+1. **Validate before admitting.** Unknown model, unsupported parameters (`logprobs`,
    `tool_choice:"required"`), a body over the limit, a prompt whose estimate already
    exceeds the window: all refused with a proper status before anything is queued.
-2. **Admit or refuse.** The queue is bounded (default 16 waiting) and so is each client
-   (default 4 in flight, keyed by API key or address). Refusals are `429` with
+2. **Admit or refuse.** The queue is bounded (default 256 waiting) and so is each client
+   (default 128 in flight, keyed by API key or address, and no more waiting than there is
+   room left in the queue, so that a few busy clients do not fill it). So is the text they hold, by the same
+   rule: 32 million characters in all, eight of the largest requests. For a model that holds one conversation,
+   a request whose estimated wait is longer than the queue's deadline is refused at once. Refusals are `429` with
    `Retry-After`. Refusals for conditions (thermal, battery, stopping) are `503`.
    A key with phone time (below) that has used it up gets `429` too, before its body is read.
 3. **Queue.** Clients take turns: the next request is the oldest of the client whose last turn
    is longest ago, with one bounded exception, model affinity (below). A queued request
-   has a deadline (default 120 s); past it the request is failed with `timeout` and never
-   touches the lane. Every request also has an absolute deadline (default 10 min).
+   has a deadline (default 300 s); past it the request is failed with `timeout` and never
+   touches the lane. Every request may also take only so much of the phone's time (default 10 min):
+   the time since it began, or in a shared model its part of every step. Waiting for others does not count.
 4. **Run.** The lane makes the model resident if needed, brings the sequence cache to the
    request's prompt (below), and generates. Tokens go into the request's own channel.
 5. **Stream.** The HTTP side drains that channel. The lane never waits on a slow client:
@@ -204,39 +216,41 @@ HTTP ─▶ parse + validate ─▶ authorize ─▶ admit ─▶ queue ─▶ l
 The SSE response is opened only when the job produces its **first token** (or after 15 s
 of waiting, so that heartbeats can start). Until then nothing is written, so a load
 failure or a prompt that overflows the window within those 15 s still travels as a real HTTP
-status (a queue timeout, 120 s by default, does so only without streaming), which is what the OpenAI SDKs retry on (408, 429, 5xx) and what an
+status (a queue timeout, 300 s by default, does so only without streaming), which is what the OpenAI SDKs retry on (408, 429, 5xx) and what an
 agent reads to trim its context (`context_length_exceeded`). After the stream opens, a failure can only be sent in-stream, as
 `data: {"error": {...}}`, which the Python SDK raises as `APIError`. One coroutine writes
 each response, so heartbeats and tokens never interleave on the channel.
 
 ### Model affinity
 
-With several models requested, strict turns swap models on every request and spend the
-phone reloading. The picker prefers the first request in turn whose model is already
+With several models requested that do not fit in memory together, strict turns swap models on every request and
+spend the phone reloading. The picker prefers the first request in turn whose model is already
 resident **unless** the request whose turn it is has waited longer than `maxAffinityWaitMs`
 (default 10 s), in which case it takes that one. This is a preference applied when the lane
-picks, not a latency bound: a long generation in progress delays everyone. The absolute
-deadline is the bound.
+picks, not a latency bound: a long generation in progress delays everyone. The phone
+time one request may take is the bound.
 
 ### Phone time
 
 A key can be given minutes an hour. `PhoneTime` charges a client for the time its requests hold
 the lane (loading, reading and writing, at least 1 s each), because that is what it takes from
-everyone else; tokens do not measure it, and a client that hangs up leaves no token count. The
+everyone else; tokens do not measure it, and a client that hangs up leaves no token count.
+In a shared model each request pays its part of every step, about once a second. The
 allowance refills continuously, is rebuilt from the run history at a restart, and is not
 interrupted when it runs out: the running request finishes and the next is refused with
-`Retry-After`. A limited key's reply also ends after 60 s of writing when another client waits,
-with finish reason `length`, and a limited key cannot load or unload models by itself. No key is
+`Retry-After`. In a model that holds one conversation, a limited key's reply also ends after 60 s of
+writing when another client waits, with finish reason `length`; a shared model lets it rest and
+goes on with it later. And a limited key cannot load or unload models by itself. No key is
 limited until someone sets it. The measurements behind this are in
 [the design](superpowers/specs/2026-12-28-client-limits-design.md).
 
 ### Cancellation
 
-A request ends early for six reasons: the client disconnected, its deadline passed, the
+A request ends early for six reasons: the client disconnected, its time was used up, the
 server is stopping, the event channel overflowed, someone cancelled it from the UI, or the
-phone reached the thermal level that cancels running work (`cancelRunningAt`, CRITICAL by
-default; SEVERE only stops admission). Overflow and heat can only end the running request;
-the other four end a queued one too. All six mark the job the same way. Stopping also fails
+phone reached the thermal level that ends running work: CRITICAL (`restAt`) for a request that
+has a model to itself, SHUTDOWN (`cancelRunningAt`) for those served together, which pause until
+then. Overflow and heat can only end a running request; the other four end a queued one too. All six mark the job the same way. Stopping also fails
 everything still queued at once, and gives the running job a grace period before marking
 it. On the lane the mark is read:
 
@@ -408,8 +422,10 @@ first gate: a runtime overflow is still translated to `context_length_exceeded`.
   session from the callback thread. Eviction, unload and rescans are lane commands, and a
   queued job re-establishes its model's residency when it runs, so no queued job can race
   an unload.
-- **Thermal.** At `SEVERE` the server stops admitting (503 with `Retry-After`) and
-  finishes what it has. At `CRITICAL` it cancels the running request too.
+- **Thermal.** Through `SEVERE` the server goes on, slower, as the phone lowers its
+  own clocks. At `CRITICAL` it stops admitting (503 with `Retry-After`) and computes nothing:
+  requests served together pause, one that has a model to itself ends. At `SHUTDOWN` those that paused end too.
+  Why: [many users](many-users.md).
 - **Starting it.** From the app, from `adb` (`am start-foreground-service` with the same
   flags as the CLI), at boot if enabled, or from another app through the
   `execuserve://start` link. That link opens a visible confirmation, never an automatic
@@ -545,7 +561,8 @@ has only temperature, and none above 1: a higher one is run at 1. The response h
 | Client disconnects mid-stream | Ktor's `HttpRequestLifecycle` cancels the handler, which cancels the job; the runner stops within a token |
 | Client disconnects while its prompt is read | the same cancel, noticed between prompt chunks: the lane was busy 37 s for nobody on the POCO before the lifecycle plugin, 0.9 s after (regression test in `ServeHostTest`) |
 | Client disconnects while queued | the handler is cancelled, the job leaves the queue |
-| Two clients, same model | they take turns on one lane; each prompt either extends the cache or resets it |
+| Two clients, same shared model | both are written in the same steps, and each keeps its own conversation in memory |
+| Two clients, same one-conversation model | they take turns on the lane; each prompt either extends the cache or resets it |
 | A key out of phone time | 429 `rate_limit_exceeded` with `Retry-After`; `x-should-retry: false` when the wait is over 60 s, so the SDKs do not hold the caller |
 | Queue full | 503 with `Retry-After` derived from recent job times; a client over its own share gets 429 |
 | Prompt longer than the window | 400 `context_length_exceeded` before queueing (estimate) or from the runtime: its two messages, or the KV cache's own when an export's prefill is shorter than its window |
@@ -559,7 +576,8 @@ has only temperature, and none above 1: a higher one is run at 1. The response h
 | DNS rebinding from a browser on the phone | `Host` check refuses it |
 | Stop pressed with requests in flight | admission closes, queued jobs get 503, the running job gets a grace period then is cancelled |
 | Port in use | server state `failed` with the reason; nothing half-started |
-| Thermal SEVERE | 503 for new work; running job finishes |
+| Thermal SEVERE | nothing changes but the speed |
+| Thermal CRITICAL | 503 for new work; shared requests pause and go on later, one that has a model to itself ends |
 | Process killed | `START_STICKY` restarts the service with the saved configuration, and the console says it restarted. On HyperOS only if Autostart is allowed: without it a crash ended serving for good on the POCO (MIUI app op 10008 logged the rejection); with it the server was back in about 2 s |
 | Two models alternating | when both remain resident, each retains its cache and avoids a reload; at capacity one, affinity groups requests to reduce reloads |
 | A second key sends a conversation that shares a prefix with the first key's | it starts over and reads `cached_tokens: 0` |
@@ -605,9 +623,9 @@ tracks live sessions and the pinned count across the process, synchronizes lifec
 probe operations, and freezes each session's thread choice until it closes. A live settings
 change unloads existing sessions before the next model adopts its new thread choice.
 
-A manual override still permits only one resident, because constructing another LLM would
+A manual override still permits only one resident that holds one conversation, because constructing another LLM would
 restore the constructor's default before reapplying the override. Unidentified pool counts
-also fall back to one resident. These safeguards need no custom native build.
+also fall back to one of those. These safeguards need no custom native build.
 
 Primary implementation references: [LLM constructor](https://github.com/pytorch/executorch/blob/v1.4.0/extension/android/jni/jni_layer_llama.cpp#L156-L165),
 [generic Module defaults](https://github.com/pytorch/executorch/blob/v1.4.0/extension/android/jni/jni_layer.cpp#L300-L319),

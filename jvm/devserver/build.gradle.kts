@@ -25,5 +25,6 @@ application {
 dependencies {
     implementation(project(":shared:server"))
     implementation(project(":shared:catalog"))
+    implementation(project(":jvm:shared-step"))
     implementation(project(":jvm:testing"))
 }

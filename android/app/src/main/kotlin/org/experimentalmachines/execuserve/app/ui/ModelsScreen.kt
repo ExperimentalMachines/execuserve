@@ -449,7 +449,16 @@ private fun RepoPanel(
                 variants.forEachIndexed { index, variant ->
                     if (index > 0) Divider()
                     val window = variant.context?.let { stringResource(R.string.host_model_context, Format.window(it)) }
-                    VariantRow(window ?: variant.installId, variant, installed.any { it.id == variant.installId }, downloads[variant.installId], onGet)
+                    val anyWindow = if (ModelMemory.isShared(variant.installId)) stringResource(R.string.build_any_context) else null
+                    VariantRow(
+                        window ?: anyWindow ?: variant.installId,
+                        variant,
+                        installed.any {
+                            it.id == variant.installId
+                        },
+                        downloads[variant.installId],
+                        onGet,
+                    )
                 }
             }
         }
@@ -498,6 +507,7 @@ private fun VariantRow(title: String, variant: CatalogVariant, installed: Boolea
 private fun kindWords(variant: CatalogVariant): String = listOfNotNull(
     shortProcessor(variant.backend),
     weightBits(variant.quantization)?.let { stringResource(R.string.build_weights, it) },
+    if (ModelMemory.isShared(variant.installId)) stringResource(R.string.build_shared) else null,
     BuildName.of(variant.installId).eightBitCache?.let { stringResource(if (it) R.string.build_cache_8 else R.string.build_cache_32) },
 ).joinToString(" · ")
 

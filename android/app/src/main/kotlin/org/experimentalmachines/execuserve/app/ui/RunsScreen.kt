@@ -85,7 +85,7 @@ fun RunsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean) {
     }
     val page = remember(shown, limit) { shown.take(limit) }
     val status by model.status.collectAsState()
-    val running = status?.running?.takeIf { picked(it.model, BuildName.of(it.model), filter) && client in setOf(null, it.client) }
+    val running = status?.jobs.orEmpty().filter { picked(it.model, BuildName.of(it.model), filter) && client in setOf(null, it.client) }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(Modifier.fillMaxSize().then(if (wide) Modifier.widthIn(max = WIDE_LIST) else Modifier), contentPadding = padding) {
@@ -99,16 +99,16 @@ fun RunsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean) {
                 }
             }
             item(key = "head") {
-                RunsHead(count = shown.size, any = runs.isNotEmpty(), empty = shown.isEmpty() && running == null, onExport = { model.exportRuns() }, onClear = {
+                RunsHead(count = shown.size, any = runs.isNotEmpty(), empty = shown.isEmpty() && running.isEmpty(), onExport = {
+                    model.exportRuns()
+                }, onClear = {
                     clearing =
                         true
                 })
             }
-            // The one running is a request like the rest: first in the list, where it stays once finished.
-            running?.let { job ->
-                item(key = "running") {
-                    PanelPart { RunningRow(job, status, installed) { model.cancelJob(job.id) } }
-                }
+            // Those running are requests like the rest: first in the list, where they stay once finished.
+            items(running, key = { "running " + it.id }) { job ->
+                PanelPart { RunningRow(job, status, installed) { model.cancelJob(job.id) } }
             }
             // Each request is its own item, drawn as it scrolls in, inside one continuous card.
             items(page, key = { it.id }) { run ->
@@ -345,9 +345,10 @@ private fun RunningRow(job: RunningJob, status: EngineStatus?, installed: List<M
             delay(TICK_MS)
         }
     }
-    val words = when (status?.lane) {
-        LaneState.LOADING -> R.string.now_loading
-        LaneState.PREFILLING -> R.string.now_reading
+    val words = when {
+        status?.lane == LaneState.LOADING -> R.string.now_loading
+        // Its own phase: others may be writing while this one is still being read.
+        job.firstTokenAtMs == 0L -> R.string.now_reading
         else -> R.string.now_writing
     }
     val waiting = status?.queued ?: 0

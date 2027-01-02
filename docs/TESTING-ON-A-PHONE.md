@@ -112,9 +112,11 @@ Autostart for this test, set it back afterwards.
 ## 7. Heat
 
 A long generation loop (the soak with `--every 1` and a long `max_tokens`) until the phone
-reports `THERMAL_STATUS_SEVERE`: new requests should get `503` with `Retry-After`, the
-console should say it paused because the phone is too hot, and admission should reopen
-when it cools.
+reports `THERMAL_STATUS_SEVERE`: the server should go on, slower. Few phones reach
+`THERMAL_STATUS_CRITICAL` quickly, so set it: after `adb shell cmd thermalservice
+override-status 4` new requests should get `503` with `Retry-After` and the console should say
+it paused because the phone is too hot. After `adb shell cmd thermalservice reset` admission
+should reopen and paused replies of a shared model should go on.
 
 ## Console layout
 

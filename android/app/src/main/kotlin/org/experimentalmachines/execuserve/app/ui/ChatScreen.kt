@@ -180,7 +180,7 @@ fun ChatScreen(model: MainViewModel, padding: PaddingValues, openModels: () -> U
                         options = chattable,
                         active = entry,
                         resident = status?.resident.orEmpty(),
-                        limit = settings?.memoryLimit ?: 1,
+                        limit = { id -> settings?.memoryLimitFor(id) ?: 1 },
                         model = model,
                         onSelect = {
                             picking = false
@@ -311,7 +311,7 @@ private fun ModelPickerSheet(
     options: List<ModelEntry>,
     active: ModelEntry,
     resident: List<ResidentInfo>,
-    limit: Int,
+    limit: (String) -> Int,
     model: MainViewModel,
     onSelect: (ModelEntry) -> Unit,
     onManage: () -> Unit,
@@ -471,13 +471,12 @@ private fun Transcript(chat: ChatState, modelName: String, model: MainViewModel,
  * request, the model loading into memory, the prompt being read, thinking, or writing.
  */
 private fun replyPhase(status: EngineStatus?, message: ChatMessage): Int {
-    val job = status?.running
-    val ours = job?.client == CONSOLE_KEY
+    val ours = status?.jobs?.any { it.client == CONSOLE_KEY } == true
     return when {
         message.content.isNotEmpty() -> R.string.chat_phase_writing
         message.reasoning.isNotEmpty() -> R.string.chat_reasoning_now
         status?.lane == LaneState.LOADING && (ours || status.loading == message.model) -> R.string.chat_phase_loading
-        job != null && !ours -> R.string.chat_phase_queued
+        status?.jobs?.isNotEmpty() == true && !ours -> R.string.chat_phase_queued
         status?.lane == LaneState.LOADING -> R.string.chat_phase_queued
         else -> R.string.chat_waiting
     }

@@ -56,6 +56,9 @@ class HostSettingsTest {
         val settings = HostSettings(defaultModel = "b", preloadModels = setOf("a", "b", "c"), maxResidentModels = 2)
         assertEquals(listOf("b", "a"), settings.startupModels())
         assertEquals(listOf("b"), settings.copy(threads = 4).startupModels())
+        val shared = settings.copy(preloadModels = setOf("a", "x-shared", "y-shared"), maxResidentModels = 3, threads = 4)
+        assertEquals(listOf("b", "x-shared", "y-shared"), shared.startupModels())
+        assertEquals(listOf(1, 3), listOf("a", "x-shared").map(shared::memoryLimitFor))
         assertEquals(3, settings.copy(maxResidentModels = 99).engineConfig().maxResidentModels)
     }
 
@@ -124,7 +127,8 @@ class HostSettingsTest {
     @Test
     fun heatHasAStepForEveryThermalLevel() {
         assertEquals(Heat.COOL, Heat.of(ThermalLevel.NONE))
-        assertEquals(Heat.CRITICAL, Heat.of(ThermalLevel.SHUTDOWN))
+        assertEquals(Heat.VERY_HOT, Heat.of(ThermalLevel.SEVERE), "the server still serves")
+        assertEquals(Heat.TOO_HOT, Heat.of(ThermalLevel.CRITICAL), "the server pauses")
         ThermalLevel.entries.forEach { Heat.of(it) }
     }
 }

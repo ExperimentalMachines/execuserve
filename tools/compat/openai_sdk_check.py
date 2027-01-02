@@ -129,7 +129,7 @@ def tools_stream():
 def errors():
     for exc, kwargs in [
         (openai.NotFoundError, dict(model="no-such-model", messages=[{"role": "user", "content": "x"}])),
-        (openai.BadRequestError, dict(model=model, n=2, messages=[{"role": "user", "content": "x"}])),
+        (openai.BadRequestError, dict(model=model, logprobs=True, messages=[{"role": "user", "content": "x"}])),
     ]:
         try:
             client.chat.completions.create(**kwargs)

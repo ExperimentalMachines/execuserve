@@ -285,11 +285,11 @@ class ServerTest {
 
     @Test
     fun unsupportedParametersAreNamed() = serve {
-        val response = chat("""$hello,"n":2}""")
+        val response = chat("""$hello,"logprobs":true}""")
         assertEquals(HttpStatusCode.BadRequest, response.status)
         val error = json(response.bodyAsText())["error"]!!.jsonObject
         assertEquals("unsupported_parameter", error["code"]!!.jsonPrimitive.content)
-        assertEquals("n", error["param"]!!.jsonPrimitive.content)
+        assertEquals("logprobs", error["param"]!!.jsonPrimitive.content)
         assertEquals(HttpStatusCode.BadRequest, chat("""$hello,"response_format":{"type":"json_object"}}""").status)
         assertEquals(HttpStatusCode.BadRequest, chat("""$hello,"tool_choice":"required"}""").status)
     }

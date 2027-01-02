@@ -82,9 +82,14 @@ data class JobRecord(
     val clientId: String = "",
     /** CPU threads the runtime computed with, when it could say. */
     val threads: Int? = null,
+    /** Its share of the phone's time, when it had others beside it; null when it had the phone to itself. */
+    val phoneMs: Long? = null,
 ) {
-    /** How long it held the lane: loading, reading and writing. Zero when it never got there. */
-    val laneMs: Long get() = (totalMs - queueMs).coerceAtLeast(0)
+    /**
+     * What it took of the phone's time: loading, reading and writing. Zero when it never got
+     * there. The shares of requests served together add up to the time they took together.
+     */
+    val laneMs: Long get() = phoneMs ?: (totalMs - queueMs).coerceAtLeast(0)
 
     /** The finish reason as OpenAI spells it, or the failure kind in the same style. */
     val outcome: String get() = finish?.wire ?: failure?.name?.lowercase().orEmpty()
@@ -115,7 +120,8 @@ data class Totals(
 data class EngineStatus(
     val lane: LaneState = LaneState.IDLE,
     val admission: Admission = Admission.OPEN,
-    val running: RunningJob? = null,
+    /** Every request being read or written now, the one that began first in front. */
+    val jobs: List<RunningJob> = emptyList(),
     val queued: Int = 0,
     val resident: List<ResidentInfo> = emptyList(),
     /** The model being opened while the lane is [LaneState.LOADING], whether a request or a person asked. */
@@ -124,4 +130,6 @@ data class EngineStatus(
     val broken: Map<String, String> = emptyMap(),
     val recent: List<JobRecord> = emptyList(),
     val totals: Totals = Totals(),
-)
+) {
+    val running: RunningJob? get() = jobs.firstOrNull()
+}

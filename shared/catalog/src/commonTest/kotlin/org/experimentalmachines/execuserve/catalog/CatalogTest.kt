@@ -28,6 +28,25 @@ class CatalogTest {
         assertEquals(listOf("qwen3-1.7b-q8kv", "qwen3-1.7b"), ModelIds.aliasesFor("qwen3-1.7b-q8kv-8da4w-gptq-4k").toList())
     }
 
+    @Test
+    fun buildsForManyClientsAreOfferedOnlyToAnAppThatKnowsTheirFolder() {
+        val file = "Qwen3-1.7B-shared-8da4w-gptq.pte"
+        val many = HfRepo("experimentalmachines/Qwen3-1.7B-shared", "abc", listOf("tokenizer.json", "shared/config.json", "shared/$file").map(::HfSibling))
+        val config = HfCatalog.parseConfig(
+            """{"runtime":"executorch","runtime_version":"1.6.0","backend":"xnnpack","source_model":"Qwen/Qwen3-1.7B",
+               "variants":[{"file":"$file","size_bytes":1280557440,"sha256":"38b8","quantization":"8da4w-gptq-g32"}]}""",
+        )
+        assertTrue(HfCatalog.configPaths(many).isEmpty(), "0.1.6 would list a file it cannot run")
+        val known = setOf(HfCatalog.BACKEND, HfCatalog.SHARED)
+        assertEquals(listOf("shared/config.json"), HfCatalog.configPaths(many, known))
+        val only = HfCatalog.variants(many, "shared/config.json", config, known).single()
+        assertEquals("qwen3-1.7b-shared-8da4w-gptq", only.installId)
+        assertEquals(HfCatalog.BACKEND, only.backend)
+        assertNull(only.context)
+        // It leaves `qwen3-1.7b` to the build that has had it: claimed by both, the name would answer 404.
+        assertEquals(setOf("qwen3-1.7b-shared"), ModelIds.aliasesFor(only.installId))
+    }
+
     private val repo = HfRepo(
         id = "experimentalmachines/Qwen3-1.7B-ExecuTorch",
         sha = "abc123",

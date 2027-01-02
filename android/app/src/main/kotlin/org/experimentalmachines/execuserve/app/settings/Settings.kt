@@ -182,8 +182,8 @@ class SettingsStore(private val context: Context) : HostStore {
     internal companion object {
         val DEFAULTS = HostSettings()
 
-        /** Browser keys kept; signing in one more revokes the oldest. */
-        const val BROWSER_KEYS = 8
+        /** Browser keys kept; signing in one more revokes the oldest. More than a phone can answer at once, or a guest would lose the page they are using. */
+        const val BROWSER_KEYS = 64
         val KEYS = stringPreferencesKey("keys")
         val WAS_SERVING = booleanPreferencesKey("was_serving")
         val WEDGED = booleanPreferencesKey("wedged")

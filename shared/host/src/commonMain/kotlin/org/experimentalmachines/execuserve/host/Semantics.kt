@@ -83,8 +83,8 @@ enum class Heat(val mood: Mood) {
     COOL(Mood.GOOD),
     WARM(Mood.GOOD),
     HOT(Mood.ATTENTION),
+    VERY_HOT(Mood.ATTENTION),
     TOO_HOT(Mood.FAILED),
-    CRITICAL(Mood.FAILED),
     ;
 
     companion object {
@@ -92,8 +92,8 @@ enum class Heat(val mood: Mood) {
             ThermalLevel.NONE -> COOL
             ThermalLevel.LIGHT -> WARM
             ThermalLevel.MODERATE -> HOT
-            ThermalLevel.SEVERE -> TOO_HOT
-            ThermalLevel.CRITICAL, ThermalLevel.EMERGENCY, ThermalLevel.SHUTDOWN -> CRITICAL
+            ThermalLevel.SEVERE -> VERY_HOT
+            ThermalLevel.CRITICAL, ThermalLevel.EMERGENCY, ThermalLevel.SHUTDOWN -> TOO_HOT
         }
     }
 }

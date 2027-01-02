@@ -175,6 +175,7 @@ private data class StoredRun(
     val battery: Int? = null,
     val charging: Boolean = true,
     val threads: Int? = null,
+    @SerialName("phone_ms") val phoneMs: Long? = null,
 ) {
     fun record() = JobRecord(
         id = id,
@@ -201,6 +202,7 @@ private data class StoredRun(
         charging = charging,
         clientId = clientId,
         threads = threads,
+        phoneMs = phoneMs,
     )
 
     companion object {
@@ -229,6 +231,7 @@ private data class StoredRun(
             battery = run.batteryPercent,
             charging = run.charging,
             threads = run.threads,
+            phoneMs = run.phoneMs,
         )
     }
 }

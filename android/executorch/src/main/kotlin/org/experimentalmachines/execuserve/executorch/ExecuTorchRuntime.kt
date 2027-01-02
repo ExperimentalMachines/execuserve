@@ -29,7 +29,9 @@ class ExecuTorchRuntime(private val allowMultipleResidents: () -> Boolean = { tr
 
     override val maxResidentModels: Int
         get() = synchronized(poolLock) {
-            if (threads == 0 && residentThreads == 0 && pinnedPoolThreads != null && allowMultipleResidents()) Int.MAX_VALUE else 1
+            // With none open here, whatever else is in memory (a model that serves many has a pool of its own) sets no limit.
+            val poolAllows = openSessions == 0 || (threads == 0 && residentThreads == 0 && pinnedPoolThreads != null)
+            if (poolAllows && allowMultipleResidents()) Int.MAX_VALUE else 1
         }
 
     /**

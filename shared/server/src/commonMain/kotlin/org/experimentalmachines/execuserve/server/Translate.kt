@@ -50,7 +50,6 @@ internal object Translate {
     fun ignoredIn(body: JsonObject): List<String> = body.keys.filter { it in IGNORED && body[it] !is JsonNull }.sorted()
 
     fun chat(request: ChatCompletionRequest, client: ClientId, template: PromptTemplate?): GenerationRequest {
-        if ((request.n ?: 1) != 1) throw ApiError.unsupported("n", "Only n=1 is supported: one model, one sequence.")
         if (request.logprobs == true) throw ApiError.unsupported("logprobs", "This runtime does not expose logprobs.")
         request.responseFormat?.let { format ->
             val type = format["type"]?.jsonPrimitive?.contentOrNull
@@ -78,36 +77,37 @@ internal object Translate {
         )
     }
 
-    /** The one text prompt of a Completions request. */
-    private fun promptText(p: JsonElement?): String = when (p) {
-        is JsonPrimitive -> p.takeIf { it.isString }?.content
+    /** The text prompts of a Completions request, each to be answered by itself. */
+    private fun promptTexts(p: JsonElement?): List<String> = when (p) {
+        is JsonPrimitive -> p.takeIf { it.isString }?.let { listOf(it.content) }
         is JsonArray -> when {
             // Token IDs ([123, 456] or [[...]]) are a prompt in the model's own vocabulary,
             // which this server cannot read: refused, not taken as the text "123".
             p.any { it is JsonArray || (it is JsonPrimitive && !it.isString) } ->
                 throw ApiError.unsupported("prompt", "Token-ID prompts are not supported. Send the prompt as text.")
-            p.size == 1 -> p[0].jsonPrimitive.content
-            else -> throw ApiError.unsupported("prompt", "Send one prompt per request.")
+            else -> p.map { it.jsonPrimitive.content }.ifEmpty { null }
         }
         else -> null
-    } ?: throw ApiError.badRequest("prompt must be a string", "prompt")
+    } ?: throw ApiError.badRequest("prompt must be a string, or several", "prompt")
 
-    fun completion(request: CompletionRequest, client: ClientId): GenerationRequest {
-        if ((request.n ?: 1) != 1) throw ApiError.unsupported("n", "Only n=1 is supported.")
+    /** One for each prompt. */
+    fun completion(request: CompletionRequest, client: ClientId): List<GenerationRequest> {
         if (request.echo == true) throw ApiError.unsupported("echo", "echo is not supported.")
         if (!request.suffix.isNullOrEmpty()) throw ApiError.unsupported("suffix", "suffix is not supported.")
         if (request.logprobs != null) throw ApiError.unsupported("logprobs", "This runtime does not expose logprobs.")
-        val prompt = promptText(request.prompt)
-        return GenerationRequest(
-            model = request.model,
-            input = PromptInput.Raw(prompt),
-            maxTokens = request.maxTokens,
-            temperature = request.temperature?.toFloat(),
-            stop = stops(request.stop),
-            client = client,
-            api = "completions",
-            stream = request.stream,
-        )
+        val stop = stops(request.stop)
+        return promptTexts(request.prompt).map { prompt ->
+            GenerationRequest(
+                model = request.model,
+                input = PromptInput.Raw(prompt),
+                maxTokens = request.maxTokens,
+                temperature = request.temperature?.toFloat(),
+                stop = stop,
+                client = client,
+                api = "completions",
+                stream = request.stream,
+            )
+        }
     }
 
     /** Tools this server cannot offer the model, for `x-execuserve-ignored`. */

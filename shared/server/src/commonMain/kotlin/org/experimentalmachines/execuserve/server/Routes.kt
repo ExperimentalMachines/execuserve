@@ -25,9 +25,12 @@ import io.ktor.utils.io.readBuffer
 import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.ChannelResult
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.selects.onTimeout
-import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.selects.selectUnbiased
 import kotlinx.io.readByteArray
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonArray
@@ -48,7 +51,10 @@ import org.experimentalmachines.execuserve.api.HttpStatus
 import org.experimentalmachines.execuserve.api.MessageObjects
 import org.experimentalmachines.execuserve.api.ModelOut
 import org.experimentalmachines.execuserve.api.ModelResponses
+import org.experimentalmachines.execuserve.api.ReplyOut
 import org.experimentalmachines.execuserve.api.Sse
+import org.experimentalmachines.execuserve.api.Timings
+import org.experimentalmachines.execuserve.api.Usage
 import org.experimentalmachines.execuserve.engine.ClientId
 import org.experimentalmachines.execuserve.engine.Engine
 import org.experimentalmachines.execuserve.engine.FailureKind
@@ -88,6 +94,10 @@ fun Application.execuServe(ctx: ServerContext) {
     // A client that hangs up cancels its handler at once, and the handler cancels its job:
     // without this, CIO said nothing until a write failed, so a client that left during a
     // long prompt kept the lane reading it for nobody (37 s on the POCO, 2026-09-30).
+    // shortcut: not for a request with `Connection: close` or HTTP/1.0. CIO stops reading such a
+    // connection (`isLastHttpRequest` in its ServerPipeline.kt, Ktor 3.6.0 to 3.6.3 and main), so
+    // its client's leaving shows only at a write, and without streaming not at all. Remove this
+    // note when Ktor reads on.
     install(HttpRequestLifecycle) { cancelCallOnClose = true }
     if (ctx.settings.corsOrigins.isNotEmpty()) {
         install(CORS) {
@@ -228,18 +238,15 @@ private suspend fun ApplicationCall.chat(ctx: ServerContext) {
     val entry = resolveModel(ctx, request.model)
     val generation = Translate.chat(request, client, ctx.engine.templateFor(entry))
     markIgnored(tree, Translate.droppedTools(request) + strictTools(tree))
-    val job = submit(ctx, generation)
-    val id = "chatcmpl-${job.id}"
-    val created = ctx.nowSeconds()
-    val model = job.model.id
+    val jobs = submitAll(ctx, listOf(generation), request.n)
+    val head = Head("chatcmpl-${jobs[0].id}", ctx.nowSeconds(), jobs[0].model.id)
     if (request.stream) {
-        stream(job, ChatStream(id, created, model, request.streamOptions?.includeUsage == true))
+        val usage = SharedUsage(jobs.size, request.n ?: 1, request.streamOptions?.includeUsage == true)
+        stream(jobs.mapIndexed { index, job -> Reply(job, ChatStream(head, index, usage)) })
     } else {
-        when (val end = drain(job)) {
-            is JobEvent.Finished -> respondJson(chatBody(id, created, end.result))
-            is JobEvent.Failed -> throw failureError(end.failure)
-            else -> throw ApiError.internal("The job ended without a result.")
-        }
+        val results = drainAll(jobs)
+        val replies = results.map { ReplyOut(it.content, it.finishReason.wire, it.reasoning, it.toolCalls.map(::toolCallOut)) }
+        respondJson(ChatResponses.completion(head.id, head.created, head.model, replies, usageOf(results, request.n ?: 1), timingsOf(results)))
     }
 }
 
@@ -275,43 +282,59 @@ private suspend fun ApplicationCall.completion(ctx: ServerContext) {
     ctx.engine.requireTime(client)
     val tree = readObject(ctx.settings.maxBodyBytes)
     val request = decode<CompletionRequest>(tree)
-    val generation = Translate.completion(request, client)
+    val generations = Translate.completion(request, client)
     markIgnored(tree)
-    val job = submit(ctx, generation)
-    val id = "cmpl-${job.id}"
-    val created = ctx.nowSeconds()
+    val jobs = submitAll(ctx, generations, request.n)
+    val head = Head("cmpl-${jobs[0].id}", ctx.nowSeconds(), jobs[0].model.id)
     if (request.stream) {
-        stream(job, CompletionStream(id, created, job.model.id, request.streamOptions?.includeUsage == true))
+        val usage = SharedUsage(jobs.size, request.n ?: 1, request.streamOptions?.includeUsage == true)
+        stream(jobs.mapIndexed { index, job -> Reply(job, CompletionStream(head, index, usage)) })
     } else {
-        when (val end = drain(job)) {
-            is JobEvent.Finished -> respondJson(
-                CompletionResponses.completion(
-                    id,
-                    created,
-                    job.model.id,
-                    end.result.content,
-                    end.result.finishReason.wire,
-                    usageOf(end.result),
-                    timingsOf(end.result),
-                ),
-            )
-            is JobEvent.Failed -> throw failureError(end.failure)
-            else -> throw ApiError.internal("The job ended without a result.")
-        }
+        val results = drainAll(jobs)
+        val replies = results.map { ReplyOut(it.content, it.finishReason.wire) }
+        respondJson(CompletionResponses.completion(head.id, head.created, head.model, replies, usageOf(results, request.n ?: 1), timingsOf(results)))
     }
 }
 
-private fun chatBody(id: String, created: Long, result: GenerationResult): JsonObject = ChatResponses.completion(
-    id = id,
-    created = created,
-    model = result.model,
-    content = result.content,
-    reasoning = result.reasoning.ifEmpty { null },
-    toolCalls = result.toolCalls.map { toolCallOut(it) },
-    finishReason = result.finishReason.wire,
-    usage = usageOf(result),
-    timings = timingsOf(result),
-)
+/**
+ * A job for each reply asked for, [n] to each of [prompts], in that order. They are ordinary
+ * requests of this client from here on: they share the pages of their prompt and the steps,
+ * and count one by one against its limits. All are taken or, when one is refused, none.
+ */
+private suspend fun ApplicationCall.submitAll(ctx: ServerContext, prompts: List<GenerationRequest>, n: Int?): List<Job> {
+    val each = n ?: 1
+    if (each < 1) throw ApiError.badRequest("n must be at least 1", "n")
+    val most = ctx.engine.config.maxPerClient
+    if (each.toLong() * prompts.size > most) {
+        throw ApiError.badRequest("A client can have $most replies written at once, and this asks for more.", if (each > 1) "n" else "prompt")
+    }
+    val jobs = mutableListOf<Job>()
+    try {
+        // One reading of the prompt to report on, however many replies.
+        for (prompt in prompts) repeat(each) { jobs += submit(ctx, if (jobs.isEmpty()) prompt else prompt.copy(reportProgress = false)) }
+        return jobs
+    } catch (refused: Throwable) {
+        jobs.forEach { it.cancel() }
+        throw refused
+    }
+}
+
+/** What all of [jobs] ended with; the first that fails ends the others. */
+private suspend fun drainAll(jobs: List<Job>): List<GenerationResult> = try {
+    coroutineScope {
+        jobs.map { job ->
+            async {
+                when (val end = drain(job)) {
+                    is JobEvent.Finished -> end.result
+                    is JobEvent.Failed -> throw failureError(end.failure)
+                    else -> throw ApiError.internal("The job ended without a result.")
+                }
+            }
+        }.awaitAll()
+    }
+} finally {
+    jobs.cancelOpen()
+}
 
 internal suspend fun ApplicationCall.submit(ctx: ServerContext, request: GenerationRequest): Job = try {
     // Submitted under the resolved id: on a model's endpoint the name asked for may be any.
@@ -353,66 +376,40 @@ internal interface StreamFormat {
     fun heartbeat(): String = Sse.comment("working")
 }
 
+/** One of the replies a request is answered with, and how it is written. */
+internal class Reply(val job: Job, val format: StreamFormat)
+
+internal suspend fun ApplicationCall.stream(job: Job, format: StreamFormat, beforeFinish: suspend (GenerationResult) -> Unit = {}) =
+    stream(listOf(Reply(job, format)), beforeFinish)
+
 /**
- * Streams [job] as server-sent events.
+ * Streams [replies] as server-sent events, each as it is written.
  *
  * Nothing is written until the first token (or [COMMIT_AFTER_MS] of silence), so a job
  * that fails on the way there (a queue timeout, a model that will not load, a prompt the
  * window cannot hold) still answers with a real status, which is what the OpenAI SDKs
  * retry on. After that a failure can only travel in-stream, as an `error` object the
- * Python SDK raises. One coroutine does all the writing, heartbeats included.
+ * Python SDK raises, and ends the stream. One coroutine does all the writing, heartbeats
+ * included.
  */
-@OptIn(ExperimentalCoroutinesApi::class)
-internal suspend fun ApplicationCall.stream(job: Job, format: StreamFormat, beforeFinish: suspend (GenerationResult) -> Unit = {}) {
+internal suspend fun ApplicationCall.stream(replies: List<Reply>, beforeFinish: suspend (GenerationResult) -> Unit = {}) {
+    val jobs = replies.map { it.job }
     try {
-        val early = mutableListOf<JobEvent>()
-        var terminal: JobEvent? = null
-        while (true) {
-            val next = receiveWithin(job, COMMIT_AFTER_MS) ?: break
-            if (next.isClosed) {
-                terminal = job.outcome.await()
-                break
-            }
-            // Progress was asked for, so it opens the stream: a client that wants it has
-            // traded an early failure's HTTP status for seeing the prompt being read.
-            val event = next.getOrNull()
-            if (event is JobEvent.Delta || event is JobEvent.Progress) {
-                early += event
-                break
-            }
-        }
-        (terminal as? JobEvent.Failed)?.let { throw failureError(it.failure) }
+        // Progress was asked for, so it opens the stream: a client that wants it has
+        // traded an early failure's HTTP status for seeing the prompt being read.
+        var next = nextOf(replies, COMMIT_AFTER_MS)
+        while (next?.second is JobEvent.Started) next = nextOf(replies, COMMIT_AFTER_MS)
+        (next?.second as? JobEvent.Failed)?.let { throw failureError(it.failure) }
 
         response.header(HttpHeaders.CacheControl, "no-cache")
         response.header("X-Accel-Buffering", "no")
         val written = CompletableDeferred<Unit>()
         respondBytesWriter(contentType = ContentType.Text.EventStream) {
             try {
-                format.opening().forEach { send(it) }
-                early.forEach { event -> format.lines(event).forEach { send(it) } }
-                var end = terminal
-                while (end == null) {
-                    val next = receiveWithin(job, HEARTBEAT_MS)
-                    when {
-                        next == null -> send(format.heartbeat())
-                        next.isClosed -> end = job.outcome.await()
-                        else -> next.getOrNull()?.let { event -> format.lines(event).forEach { send(it) } }
-                    }
-                }
-                when (end) {
-                    is JobEvent.Finished -> {
-                        // Before the terminal event: a client acting on it at once must find
-                        // whatever it announces already done.
-                        beforeFinish(end.result)
-                        format.finish(end.result).forEach { send(it) }
-                    }
-                    is JobEvent.Failed -> format.failure(failureError(end.failure)).forEach { send(it) }
-                    else -> Unit
-                }
-                format.done().forEach { send(it) }
+                write(replies, next, beforeFinish)
             } catch (gone: Throwable) {
                 // A write to a closed socket is how a disconnect shows itself.
-                job.cancel(FailureKind.CLIENT_GONE)
+                jobs.cancelOpen()
                 throw gone
             } finally {
                 written.complete(Unit)
@@ -424,26 +421,57 @@ internal suspend fun ApplicationCall.stream(job: Job, format: StreamFormat, befo
         // A real disconnect still cancels this await and reaches the cleanup below.
         written.await()
     } finally {
-        if (!job.outcome.isCompleted) job.cancel(FailureKind.CLIENT_GONE)
+        jobs.cancelOpen()
     }
 }
+
+/** Everything from the opening to the terminator; [first] was received before the stream began. */
+private suspend fun ByteWriteChannel.write(replies: List<Reply>, first: Pair<Reply, JobEvent>?, beforeFinish: suspend (GenerationResult) -> Unit) {
+    replies.forEach { reply -> reply.format.opening().forEach { send(it) } }
+    val open = replies.toMutableList()
+    var next = first ?: nextOf(open, HEARTBEAT_MS)
+    while (open.isNotEmpty()) {
+        next?.let { (reply, event) ->
+            // Before the terminal event: a client acting on it at once must find whatever it
+            // announces already done.
+            if (event is JobEvent.Finished) beforeFinish(event.result)
+            // Before the error is written, which a client that does not read can hold up.
+            if (event is JobEvent.Failed) replies.map { it.job }.cancelOpen()
+            reply.format.lines(event).forEach { send(it) }
+            if (event is JobEvent.Finished) open -= reply
+            if (event is JobEvent.Failed) open.clear()
+        }
+        if (next == null) send(replies.first().format.heartbeat())
+        if (open.isNotEmpty()) next = nextOf(open, HEARTBEAT_MS)
+    }
+    replies.first().format.done().forEach { send(it) }
+}
+
+private fun List<Job>.cancelOpen() = forEach { if (!it.outcome.isCompleted) it.cancel(FailureKind.CLIENT_GONE) }
 
 /** What [event] adds to a stream in this format; events a format does not carry add nothing. */
 private fun StreamFormat.lines(event: JobEvent): List<String> = when (event) {
     is JobEvent.Delta -> delta(event)
     is JobEvent.Progress -> progress(event)
-    else -> emptyList()
+    is JobEvent.Finished -> finish(event.result)
+    is JobEvent.Failed -> failure(failureError(event.failure))
+    is JobEvent.Started -> emptyList()
 }
 
 /**
- * The next event, or null after [timeoutMs]. A select rather than a timeout around
- * `receive`, because a receive cancelled by its timeout can drop an element it had already
- * taken off the channel, and a dropped element is a missing piece of someone's reply.
+ * The next event of any of [replies], its outcome once there are no more, or null after
+ * [timeoutMs]. A select rather than a timeout around `receive`, because a receive cancelled
+ * by its timeout can drop an element it had already taken off the channel, and a dropped
+ * element is a missing piece of someone's reply. Unbiased, or the first of several replies
+ * would keep a slow reader from the others.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
-private suspend fun receiveWithin(job: Job, timeoutMs: Long): ChannelResult<JobEvent>? = select {
-    job.stream.onReceiveCatching { it }
-    onTimeout(timeoutMs) { null }
+private suspend fun nextOf(replies: List<Reply>, timeoutMs: Long): Pair<Reply, JobEvent>? {
+    val (reply, event) = selectUnbiased<Pair<Reply, ChannelResult<JobEvent>>?> {
+        replies.forEach { reply -> reply.job.stream.onReceiveCatching { reply to it } }
+        onTimeout(timeoutMs) { null }
+    } ?: return null
+    return reply to (event.getOrNull() ?: reply.job.outcome.await())
 }
 
 private suspend fun ByteWriteChannel.send(text: String) {
@@ -457,47 +485,70 @@ private abstract class DataStream : StreamFormat {
     abstract fun deltaChunks(delta: JobEvent.Delta): List<JsonObject>
     abstract fun finishChunks(result: GenerationResult): List<JsonObject>
 
+    /** After the last reply of the request. */
+    abstract fun lastChunks(): List<JsonObject>
+
     override fun opening() = openingChunks().map(Sse::data)
     override fun delta(delta: JobEvent.Delta) = deltaChunks(delta).map(Sse::data)
     override fun finish(result: GenerationResult) = finishChunks(result).map(Sse::data)
     override fun failure(error: ApiError) = listOf(Sse.data(error.toJson()))
-    override fun done() = listOf(Sse.DONE)
+    override fun done() = lastChunks().map(Sse::data) + Sse.DONE
 }
 
-private class ChatStream(private val id: String, private val created: Long, private val model: String, private val includeUsage: Boolean) : DataStream() {
-    override fun progress(progress: JobEvent.Progress) = listOf(
-        Sse.data(
-            ChatResponses.progressChunk(id, created, model, progress.processedChars, progress.totalChars, progress.cachedTokens, progress.elapsedMs),
-        ),
-    )
+/** What every chunk of a response says of it. */
+private class Head(val id: String, val created: Long, val model: String)
 
-    override fun openingChunks() = listOf(ChatResponses.chunk(id, created, model, ChatResponses.roleDelta()))
+/** What the replies to one request cost together, once the last of them is done. */
+private class SharedUsage(replies: Int, private val n: Int, private val wanted: Boolean) {
+    private val results = arrayOfNulls<GenerationResult>(replies)
+
+    fun finished(index: Int, result: GenerationResult) {
+        results[index] = result
+    }
+
+    /** Nothing when nobody asked, or when a reply failed. */
+    fun chunk(write: (Usage, Timings?) -> JsonObject): List<JsonObject> {
+        val all = results.filterNotNull()
+        return if (wanted && all.size == results.size) listOf(write(usageOf(all, n), timingsOf(all))) else emptyList()
+    }
+}
+
+private class ChatStream(private val head: Head, private val index: Int, private val usage: SharedUsage) : DataStream() {
+    override fun progress(progress: JobEvent.Progress) = with(progress) {
+        listOf(Sse.data(ChatResponses.progressChunk(head.id, head.created, head.model, processedChars, totalChars, cachedTokens, elapsedMs)))
+    }
+
+    private fun chunk(delta: JsonObject, finishReason: String? = null) = ChatResponses.chunk(head.id, head.created, head.model, delta, finishReason, index)
+
+    override fun openingChunks() = listOf(chunk(ChatResponses.roleDelta()))
 
     override fun deltaChunks(delta: JobEvent.Delta): List<JsonObject> = buildList {
-        if (delta.reasoning.isNotEmpty()) add(ChatResponses.chunk(id, created, model, ChatResponses.reasoningDelta(delta.reasoning)))
-        if (delta.content.isNotEmpty()) add(ChatResponses.chunk(id, created, model, ChatResponses.contentDelta(delta.content)))
+        if (delta.reasoning.isNotEmpty()) add(chunk(ChatResponses.reasoningDelta(delta.reasoning)))
+        if (delta.content.isNotEmpty()) add(chunk(ChatResponses.contentDelta(delta.content)))
     }
 
     override fun finishChunks(result: GenerationResult): List<JsonObject> = buildList {
-        if (result.toolCalls.isNotEmpty()) {
-            add(ChatResponses.chunk(id, created, model, ChatResponses.toolCallsDelta(result.toolCalls.map { toolCallOut(it) })))
-        }
-        add(ChatResponses.chunk(id, created, model, ChatResponses.emptyDelta(), result.finishReason.wire))
-        if (includeUsage) add(ChatResponses.usageChunk(id, created, model, usageOf(result), timingsOf(result)))
+        usage.finished(index, result)
+        if (result.toolCalls.isNotEmpty()) add(chunk(ChatResponses.toolCallsDelta(result.toolCalls.map(::toolCallOut))))
+        add(chunk(ChatResponses.emptyDelta(), result.finishReason.wire))
     }
+
+    override fun lastChunks() = usage.chunk { all, timings -> ChatResponses.usageChunk(head.id, head.created, head.model, all, timings) }
 }
 
-private class CompletionStream(private val id: String, private val created: Long, private val model: String, private val includeUsage: Boolean) :
-    DataStream() {
+private class CompletionStream(private val head: Head, private val index: Int, private val usage: SharedUsage) : DataStream() {
+    private fun chunk(text: String, finishReason: String?) = CompletionResponses.chunk(head.id, head.created, head.model, text, finishReason, index)
+
     override fun openingChunks() = emptyList<JsonObject>()
 
-    override fun deltaChunks(delta: JobEvent.Delta): List<JsonObject> =
-        if (delta.content.isEmpty()) emptyList() else listOf(CompletionResponses.chunk(id, created, model, delta.content, null))
+    override fun deltaChunks(delta: JobEvent.Delta): List<JsonObject> = if (delta.content.isEmpty()) emptyList() else listOf(chunk(delta.content, null))
 
-    override fun finishChunks(result: GenerationResult): List<JsonObject> = buildList {
-        add(CompletionResponses.chunk(id, created, model, "", result.finishReason.wire))
-        if (includeUsage) add(CompletionResponses.usageChunk(id, created, model, usageOf(result)))
+    override fun finishChunks(result: GenerationResult): List<JsonObject> {
+        usage.finished(index, result)
+        return listOf(chunk("", result.finishReason.wire))
     }
+
+    override fun lastChunks() = usage.chunk { all, _ -> CompletionResponses.usageChunk(head.id, head.created, head.model, all) }
 }
 
 // ----------------------------------------------------------------------------------------

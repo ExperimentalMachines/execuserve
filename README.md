@@ -132,7 +132,7 @@ adb, loads the model, and prints the base URL and the key.
 | `POST /apply-template` | The exact prompt a chat request renders to, without running it (llama.cpp's name) |
 | `GET /metrics` | Prometheus text: `execuserve_` counters, gauges, time to first token and request quantiles |
 | `GET /v1/execuserve/runs` | The caller's own run history as JSON with per-model summaries, or `?format=csv` |
-| `GET /v1/execuserve/status` | The lane, the queue, resident models, threads, the caller's recent requests and what its key may do (`permissions`, and `phone_time` when it is limited); another key's running request shows its progress but not who sent it |
+| `GET /v1/execuserve/status` | The lane, the queue, resident models, threads, the caller's recent requests and what its key may do (`permissions`, and `phone_time` when it is limited); `active` lists every request being served, `running` the first of them; another key's shows its progress but not who sent it |
 | `POST /v1/execuserve/models/{id}/load` · `/unload` | Explicit residency, for keys allowed to ([below](#what-a-key-may-do)) |
 | `GET /health` | No key needed |
 
@@ -149,7 +149,7 @@ permissions, set in **Settings → API keys → Permissions** and applied from i
 |---|---|---|
 | Chat | Chat Completions, Completions, Responses, Messages, `count_tokens`, `/apply-template` | on |
 | Load and unload models | `POST /v1/execuserve/models/{id}/load` and `/unload`, which act for every app: an unload makes another app's next request wait for a reload and lose its cache, and a load can push out its model | off |
-| Phone time | How many minutes an hour its requests may keep the phone busy: loading, reading and writing. It refills all the time. Past it, `429` with `Retry-After`. A limited key cannot load or unload models by itself, and its reply ends after a minute of writing if someone else waits | no limit |
+| Phone time | How many minutes an hour its requests may keep the phone busy: loading, reading and writing. It refills all the time. Past it, `429` with `Retry-After`; of the replies it has begun, one goes on and the others end where they are. A limited key cannot load or unload models by itself, and its reply ends after a minute of writing if someone else waits | no limit |
 | Models | Every model (including ones installed later), or only those ticked. `/v1/models` lists only those; another is refused | every model |
 
 Any key let in may list its models and read status, its own runs and `/metrics`. A refusal is
@@ -165,16 +165,16 @@ sends no key may chat with every model, which no key's limits can stop; the edit
 
 | Parameters | |
 |---|---|
-| Honoured | `max_tokens` / `max_completion_tokens` / `max_output_tokens`, `temperature` (above 1 counts as 1: the runtime goes no higher), `stop`, function `tools`, `tool_choice` `auto` / `none` |
+| Honoured | `max_tokens` / `max_completion_tokens` / `max_output_tokens`, `temperature` (above 1 counts as 1: the runtime goes no higher), `stop`, function `tools`, `tool_choice` `auto` / `none`, `n` and several prompts in one completion (each reply counts as a request of its key, 32 at once unless you set another limit) |
 | Accepted and ignored | `top_p`, penalties, `seed`, `logit_bias`, `user`, `include`: the runtime's sampler has only a temperature. Each response names what it ignored in `x-execuserve-ignored`; non-function tools (hosted `web_search`, MCP `namespace` groups, custom tools) are dropped and named there too |
-| Refused with a 400 naming the parameter | `n > 1`, `logprobs`, forced tool choice (`required`, a named function, Anthropic's `any` / `tool`), JSON-schema output, images and audio. Each needs the runtime to constrain or expose sampling, which ExecuTorch's LLM runner does not |
+| Refused with a 400 naming the parameter | `logprobs`, forced tool choice (`required`, a named function, Anthropic's `any` / `tool`), JSON-schema output, images and audio. Each needs the runtime to constrain or expose sampling, which ExecuTorch's LLM runner does not |
 
 - **Reasoning.** Qwen3 and SmolLM3 reason by default, as their templates do. Turn it off per
   request with `chat_template_kwargs: {"enable_thinking": false}`, `reasoning_effort: "none"`
   (Chat Completions) or `reasoning: {"effort": "minimal"}` (Responses), or for every request
   in Settings. It comes back as `reasoning_content`, or as a `reasoning` output item.
 - **Stored responses.** `store` defaults to true, as on OpenAI. Stored in memory only, per
-  key: at most 64 responses, 4 MiB and an hour. Anything else is a 400
+  key: at most 64 responses, 4 MiB and an hour, and 16 MiB for all keys. Anything else is a 400
   `previous_response_not_found`, never a silent fresh start.
 - **Extensions.** `usage.prompt_tokens_details.cached_tokens` reports what the cache saved;
   `timings` gives queue, load, prefill and decode in llama.cpp's vocabulary; with
@@ -242,9 +242,9 @@ Model IDs in paths are percent-encoded; clients still send the ID in the request
 request for another model on a scoped route is refused (`model_endpoint_mismatch`). The
 unscoped `/v1` and root page keep serving every installed model. Scoped routes share keys,
 limits and one compute queue: they are addresses, not separate security boundaries. Models
-stay loaded together but run one request at a time; each resident model costs memory, and
-memory pressure can evict them. Multiple resident models need automatic CPU threads with the
-pinned runtime.
+stay loaded together and take turns; each resident model costs memory, and
+memory pressure can evict them. Models that hold one conversation stay loaded together only
+with automatic CPU threads.
 
 ## Getting a model onto the phone
 
@@ -279,27 +279,34 @@ guarded by `android.permission.DUMP`, which the shell holds and ordinary apps ca
 
 ## How it behaves
 
-- **One compute lane.** ExecuTorch's LLM runner holds one sequence and one KV cache per
-  loaded model and cannot batch, and a phone CPU runs one sequence well, so requests queue
-  for a single lane, and clients take turns on it. The queue is bounded (16 waiting, 4 per client by default): a client
+- **Many users at once.** A shared model (`shared` in its name) writes every request that fits
+  in the same step and keeps each conversation in memory; see [docs/many-users.md](docs/many-users.md).
+  Other exports hold one conversation, so their requests queue and clients take turns. The queue
+  is bounded (256 waiting, 128 per client by default), and a request whose estimated wait is
+  longer than its timeout is refused at once: a client
   over its share gets `429`, a full server `503`, both with a `Retry-After` the SDKs honour.
   Timeouts, cancellations and disconnects, even while a prompt is still being read, stop the
   runtime within one prompt chunk.
 - **Cache reuse is per key.** A Qwen3 tool loop's second request reused 174 of 205 prompt
   tokens on the POCO. Another key's request starts the cache over, so `cached_tokens` and the
-  time to first token never tell one client what another asked.
+  time to first token never tell one client what another asked. In a shared model each key's
+  conversations stay in memory side by side.
 - **CPU threads.** ExecuTorch picks the performance cores minus one; the setting overrides
   it. On the POCO, 4 threads decoded at 22 tokens a second against the default's 18, and
   8 threads read prompts at 199 against 184.
 - **Every run is kept:** the figures, never the prompt, the reply or a key, for the last
   10,000 runs or 30 days. The Requests tab shows them over a day, a week or a month, by model
   and by client, and flags a run whose own timings disagree.
+- **Serving many: leave the app on the screen.** Behind other apps a Galaxy S24 Ultra gives it 4 of 8
+  cores, and once warm stops it again and again: eight replies at once then came at 27 to 35 tokens a
+  second in all, against 142 to 229 on the screen ([measured](docs/many-users.md#later-on-two-phones)).
 - **In the background.** Under forced deep Doze with the screen off, the emulator served a
   request over its network in 119 ms. On Xiaomi's HyperOS, Autostart decides whether Android
   may restart the server after its process dies; the console names it, and
   `tools/execuserve unrestrict` grants it over adb.
-- **Heat and battery.** At thermal status `SEVERE` new requests get `503` with a retry time;
-  at `CRITICAL` the running one is stopped. A battery floor can be set.
+- **Heat and battery.** A hot phone lowers its own clocks and the server goes on, slower. At thermal
+  status `CRITICAL` new requests get `503` with a retry time and the running ones pause, or end
+  if the model holds one conversation. At `SHUTDOWN` the paused ones end too. A battery floor can be set.
 
 ## The console
 

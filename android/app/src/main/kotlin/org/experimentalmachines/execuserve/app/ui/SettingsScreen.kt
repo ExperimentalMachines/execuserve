@@ -159,7 +159,7 @@ fun SettingsScreen(model: MainViewModel, padding: PaddingValues, wide: Boolean) 
                         active?.let { stringResource(R.string.settings_threads_now, it) } ?: stringResource(R.string.settings_threads_idle),
                         options = Choices.threads(model.cpuCores).map { n -> n to if (n == 0) automatic else n.toString() },
                         selected = current.threads,
-                        onSelect = { v -> update { it.copy(threads = v, maxResidentModels = if (v > 0) 1 else it.maxResidentModels) } },
+                        onSelect = { v -> update { it.copy(threads = v) } },
                     )
                     Text(
                         stringResource(R.string.settings_threads_note),

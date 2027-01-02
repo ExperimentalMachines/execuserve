@@ -1,6 +1,7 @@
 package org.experimentalmachines.execuserve.host
 
 import org.experimentalmachines.execuserve.engine.EngineConfig
+import org.experimentalmachines.execuserve.engine.ModelMemory
 import org.experimentalmachines.execuserve.engine.Units
 import org.experimentalmachines.execuserve.server.BindMode
 import org.experimentalmachines.execuserve.server.ServerSettings
@@ -66,7 +67,7 @@ data class HostSettings(
     )
 
     fun engineConfig() = ENGINE.copy(
-        maxResidentModels = residentLimit,
+        maxResidentModels = memoryLimit,
         maxQueued = maxQueued.coerceAtLeast(1),
         maxPerClient = maxPerClient,
         queueTimeoutMs = queueTimeoutSeconds * MS_PER_SECOND,
@@ -83,20 +84,23 @@ data class HostSettings(
     )
 
     /** Resolve aliases and discard missing models before they consume a startup slot. */
-    fun startupModels(resolve: (String) -> String? = { it }): List<String> = startupOrder(resolve).take(memoryLimit)
+    fun startupModels(resolve: (String) -> String? = { it }): List<String> {
+        val order = startupOrder(resolve)
+        return (order - order.filter { memoryLimitFor(it) < memoryLimit }.drop(1).toSet()).take(memoryLimit)
+    }
 
-    /** Every model selected to load at start, in the order startup takes them; [memoryLimit] of them load. */
+    /** Every model selected to load at start, in the order startup takes them; [startupModels] of them load. */
     fun startupOrder(resolve: (String) -> String? = { it }): List<String> =
         (listOfNotNull(defaultModel) + preloadModels.sorted()).mapNotNull(resolve).distinct()
 
     /** Whether going from [running] to this needs the listener restarted; engine limits apply live. */
     fun needsRestartFrom(running: HostSettings) = serverSettings() != running.serverSettings()
 
-    /** The resident-model setting, clamped to what one phone can hold. */
-    private val residentLimit get() = maxResidentModels.coerceIn(Choices.RESIDENT_MODELS)
+    /** The most models kept in memory at once: the setting, clamped to what one phone can hold. */
+    val memoryLimit: Int get() = maxResidentModels.coerceIn(Choices.RESIDENT_MODELS)
 
-    /** The most models in memory at once, as the engine applies it: one with a manual thread count. */
-    val memoryLimit: Int get() = if (threads == 0) residentLimit else 1
+    /** The same for models like [id]: with a manual thread count the runtime holds one that keeps one conversation. Those that serve many have threads of their own. */
+    fun memoryLimitFor(id: String): Int = if (threads == 0 || ModelMemory.isShared(id)) memoryLimit else 1
 
     private fun list(text: String) = text.split(',', ' ', '\n').map { it.trim() }.filter { it.isNotEmpty() }
 
@@ -115,7 +119,7 @@ object Choices {
 
     /** From one: a queue of none refused every request, even on an idle server. */
     val QUEUE_SIZES = 1..256
-    val PER_CLIENT = 1..64
+    val PER_CLIENT = 1..256
     val QUEUE_TIMEOUT_SECONDS = 5..3_600
     val REQUEST_TIMEOUT_SECONDS = 10..7_200
 

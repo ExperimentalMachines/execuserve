@@ -12,6 +12,7 @@ class BuildNameTest {
         assertEquals(BuildName("qwen3-1.7b", 4_096, null, HfCatalog.QNN), BuildName.of("qwen3-1.7b-qnn-hybrid-4k"))
         assertEquals(BuildName("qwen3-4b", 4_096, null, HfCatalog.NEUROPILOT), BuildName.of("qwen3-4b-neuropilot-a16w4-4k"))
         assertEquals(BuildName("smollm2_135m", null, null, null), BuildName.of("smollm2_135m_xnnpack_8da8w"))
+        assertEquals(BuildName("qwen3-1.7b", null, null, null, shared = true), BuildName.of("qwen3-1.7b-shared-8da4w-gptq"))
         // A name that describes no build is the model's, whole.
         assertEquals(BuildName("phi-4-mini-instruct", null, null, null), BuildName.of("phi-4-mini-instruct"))
     }

@@ -295,6 +295,7 @@ class ModelScopeTest {
                     val theirs = json(seen.bodyAsText())["running"]!!.jsonObject
                     assertEquals("alpha", theirs["model"]!!.jsonPrimitive.content)
                     assertFalse("client" in theirs)
+                    assertEquals(theirs, json(seen.bodyAsText())["active"]!!.jsonArray.single())
                     assertEquals(0, theirs["prompt_chars"]!!.jsonPrimitive.content.toInt())
                     val other = http.send("/models/second/v1/messages", body("second"), anthropic = true)
                     assertEquals(HttpStatusCode.TooManyRequests, other.status, other.bodyAsText())

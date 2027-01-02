@@ -16,6 +16,7 @@ import org.experimentalmachines.execuserve.executorch.NativeCrashGuard
 import org.experimentalmachines.execuserve.host.Endpoint
 import org.experimentalmachines.execuserve.host.HostPlatform
 import org.experimentalmachines.execuserve.server.BindMode
+import org.experimentalmachines.execuserve.sharedstep.SharedStepRuntime
 import java.util.concurrent.Executors
 
 /** What [org.experimentalmachines.execuserve.host.ServeHost] needs from Android. */
@@ -49,13 +50,21 @@ class AndroidPlatform(context: Context) : HostPlatform {
 
     private val activityManager = context.getSystemService(ActivityManager::class.java)
 
-    override fun runtime(): LlmRuntime = ExecuTorchRuntime(allowMultipleResidents = {
-        // Native weights/KV are outside the Java heap. Use the platform's pressure signal,
-        // not Runtime.freeMemory(), and do not pretend model file size predicts peak RSS.
-        val memory = ActivityManager.MemoryInfo()
-        activityManager.getMemoryInfo(memory)
-        !memory.lowMemory && memory.availMem > memory.threshold
-    })
+    private fun memory() = ActivityManager.MemoryInfo().also(activityManager::getMemoryInfo)
+
+    override fun runtime(): LlmRuntime = SharedStepRuntime(
+        others = ExecuTorchRuntime(allowMultipleResidents = {
+            // Native weights/KV are outside the Java heap. Use the platform's pressure signal,
+            // not Runtime.freeMemory(), and do not pretend model file size predicts peak RSS.
+            val memory = memory()
+            !memory.lowMemory && memory.availMem > memory.threshold
+        }),
+        mark = NativeCrashGuard::mark,
+        // Asked, not waited for: since Android 14 an app is no longer told when memory runs short while it is in use.
+        // Twice the threshold is left alone: at once (131 MB on a Galaxy A16 with 3.5 GB) a third of this app was
+        // swapped out after twelve minutes, and at half of it Android killed the app.
+        spare = { memory().run { availMem - 2 * threshold } },
+    )
 
     override fun lane(): CloseableCoroutineDispatcher = Executors.newSingleThreadExecutor { runnable ->
         Thread(null, runnable, "execuserve-lane", LANE_STACK_BYTES)

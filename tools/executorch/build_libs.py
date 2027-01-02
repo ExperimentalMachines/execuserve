@@ -1,6 +1,7 @@
 """Build ExecuTorch v1.6.0's Android native libraries with XNNPACK, Vulkan and QNN on Modal,
 with patch_qnn.py applied, the way scripts/build_android_library.sh builds them (its native
-half; the Java classes do not change and come from the published AAR).
+half; the Java classes do not change and come from the published AAR). Then the app's own
+libexecuserve_shared.so (android/executorch/src/main/cpp) against the same installed build.
 
     modal run --detach build_libs.py
     modal volume get execuserve-executorch aar-libs/v1.6.0-execuserve ./out
@@ -63,6 +64,7 @@ image = (
     )
     .env({"PATH": f"/opt/vulkansdk/{VULKAN_SDK}/x86_64/bin:/usr/local/bin:/usr/bin:/bin"})
     .add_local_file(HERE / "patch_qnn.py", "/root/patch_qnn.py", copy=True)
+    .add_local_dir(HERE / "../../android/executorch/src/main/cpp", "/root/shared_step", copy=True)
 )
 app = modal.App("execuserve-executorch-android", image=image)
 volume = modal.Volume.from_name("execuserve-executorch", create_if_missing=True)
@@ -90,6 +92,8 @@ def build() -> list[str]:
     run(["git", "clone", "--depth", "1", "--branch", TAG, "--recurse-submodules", "--shallow-submodules",
          "https://github.com/pytorch/executorch.git", str(src)])
     run(["python", "/root/patch_qnn.py", str(src)])
+    # The upstream fix that lets a loaded model use fewer threads (shared_step.cpp); ExecuTorch still pins the copy before it.
+    run(["git", "apply", "/root/shared_step/pthreadpool.patch"], cwd=src / "backends/xnnpack/third-party/pthreadpool")
     ndk = f"/opt/android-ndk-{NDK}"
     out = "cmake-out-android-arm64-v8a"
     configure = ["cmake", ".", f"-DCMAKE_INSTALL_PREFIX={out}",
@@ -101,6 +105,8 @@ def build() -> list[str]:
          "-DEXECUTORCH_BUILD_QNN=ON", f"-DQNN_SDK_ROOT=/opt/qairt-zip/qairt/{QAIRT}",
          "-DEXECUTORCH_BUILD_VULKAN=ON", "-DXNNPACK_ENABLE_ARM_SME2=ON", "-DFLATCC_ALLOW_WERROR=OFF",
          "-DSUPPORT_REGEX_LOOKAHEAD=ON", "-DCMAKE_BUILD_TYPE=Release", "-DKLEIDIAI_SOURCE_DIR=/opt/kleidiai",
+         # Checks a model's program before following it (80 to 220 KB of each file); only debug builds do by default.
+         "-DEXECUTORCH_ENABLE_PROGRAM_VERIFICATION=ON",
          f"-DCMAKE_SHARED_LINKER_FLAGS={PAGE_SIZE_FLAG}", f"-B{out}"]
     # Configure downloads third-party sources (KleidiAI from gitlab.arm.com answered 504 once);
     # a transient failure there is retried rather than costing the build.
@@ -111,21 +117,29 @@ def build() -> list[str]:
     else:
         raise RuntimeError("cmake configure failed three times")
     run(["cmake", "--build", out, "-j", "16", "--target", "install", "--config", "Release"], cwd=src)
+    # Its own C++ runtime and the app's minSdk (BuildConfig.MIN_SDK); its CMakeLists.txt asks for 16 KB pages.
+    shared = pathlib.Path("/root/shared_step-build")
+    run(["cmake", "-S", "/root/shared_step", "-B", str(shared),
+         f"-DCMAKE_TOOLCHAIN_FILE={ndk}/build/cmake/android.toolchain.cmake", "-DANDROID_ABI=arm64-v8a",
+         "-DANDROID_PLATFORM=android-31", "-DANDROID_STL=c++_static", "-DCMAKE_BUILD_TYPE=Release",
+         f"-DEXECUTORCH_INSTALL={src / out}"])
+    run(["cmake", "--build", str(shared), "-j", "16"])
     dest = pathlib.Path(f"/vol/aar-libs/{TAG}-execuserve/arm64-v8a")
     dest.mkdir(parents=True, exist_ok=True)
     strip = f"{ndk}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
     built = []
     jni = sorted((src / out / "extension/android").glob("*.so"))
     pairs = [(jni[0], "libexecutorch.so"),
-             (src / out / "lib/executorch/backends/qualcomm/libqnn_executorch_backend.so", "libqnn_executorch_backend.so")]
+             (src / out / "lib/executorch/backends/qualcomm/libqnn_executorch_backend.so", "libqnn_executorch_backend.so"),
+             (shared / "libexecuserve_shared.so", "libexecuserve_shared.so")]
     for path, name in pairs:
         run([strip, "--strip-unneeded", "-o", str(dest / name), str(path)])
         require_16k(f"{ndk}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf", dest / name)
         built.append(f"{name} {(dest / name).stat().st_size}")
     shutil.copy2("/root/patch_qnn.py", dest.parent / "patch_qnn.py")
     (dest.parent / "SOURCE.txt").write_text(
-        f"pytorch/executorch {TAG} + patch_qnn.py; NDK {NDK} with {PAGE_SIZE_FLAG}; QAIRT {QAIRT} headers; "
-        "XNNPACK, Vulkan, QNN, LLM JNI\n")
+        f"pytorch/executorch {TAG} + patch_qnn.py + pthreadpool.patch; NDK {NDK} with {PAGE_SIZE_FLAG}; QAIRT {QAIRT} headers; "
+        "XNNPACK, Vulkan, QNN, LLM JNI; libexecuserve_shared.so from android/executorch/src/main/cpp\n")
     volume.commit()
     print("==> built", built, flush=True)
     return built

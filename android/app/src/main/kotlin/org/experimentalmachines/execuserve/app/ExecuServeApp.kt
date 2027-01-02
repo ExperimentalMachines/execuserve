@@ -41,6 +41,7 @@ class AppGraph(context: Context) {
     val catalog = CatalogRepository(includeUncensored = BuildConfig.CATALOG_UNCENSORED) {
         buildSet {
             add(HfCatalog.BACKEND)
+            add(HfCatalog.SHARED)
             if (VulkanSupport.usable) add(HfCatalog.VULKAN)
             // Exactly this chip's NPU folder: a file compiled for another chip will not load.
             QnnSupport.soc?.takeIf { QnnSupport.usable }?.let { add(chipFolder(HfCatalog.QNN, it)) }

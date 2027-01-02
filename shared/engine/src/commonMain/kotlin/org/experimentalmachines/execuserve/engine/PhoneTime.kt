@@ -1,7 +1,7 @@
 package org.experimentalmachines.execuserve.engine
 
 /**
- * How long each client held the one lane lately, and what that leaves of a limit.
+ * How much of the phone's time each client had lately, and what that leaves of a limit.
  *
  * A limit is an allowance of so many milliseconds an hour that refills all the time and never
  * holds more than an hour's worth. What is left is worked out again from the runs each time it
@@ -11,19 +11,28 @@ package org.experimentalmachines.execuserve.engine
  * Not thread-safe; the engine keeps its own under its lock.
  */
 class PhoneTime(past: List<JobRecord> = emptyList()) {
-    private class Use(val endedAtMs: Long, val ms: Long)
+    private class Use(var endedAtMs: Long, var ms: Long, val shared: Boolean) {
+        val beganAtMs = endedAtMs
+    }
 
     private val uses = HashMap<String, ArrayDeque<Use>>()
 
     init {
-        past.sortedBy { it.finishedAtMs }.forEach { if (it.laneMs > 0) charge(it.clientId, it.finishedAtMs, it.laneMs) }
+        past.sortedBy { it.finishedAtMs }.forEach { if (it.laneMs > 0) charge(it.clientId, it.finishedAtMs, it.laneMs, shared = it.phoneMs != null) }
     }
 
-    /** Adds a run that held the lane for [ms], ending at [endedAtMs]. */
-    fun charge(clientId: String, endedAtMs: Long, ms: Long) {
+    /** Adds a run that took [ms] of the phone's time, ending at [endedAtMs]: all of it, or its part of steps [shared] with others. */
+    fun charge(clientId: String, endedAtMs: Long, ms: Long, shared: Boolean = false) {
+        if (shared && ms <= 0) return
         val own = uses.getOrPut(clientId) { ArrayDeque() }
         while (own.isNotEmpty() && endedAtMs - own.first().endedAtMs > KEPT_MS) own.removeFirst()
-        own.addLast(Use(endedAtMs, ms.coerceAtLeast(MIN_CHARGE_MS)))
+        // Shared steps are charged as they go: ten seconds of them are one entry, not one for each.
+        own.lastOrNull()?.takeIf { shared && it.shared && endedAtMs - it.beganAtMs < TOGETHER_MS }?.let {
+            it.endedAtMs = endedAtMs
+            it.ms += ms
+            return
+        }
+        own.addLast(Use(endedAtMs, if (shared) ms else ms.coerceAtLeast(MIN_CHARGE_MS), shared))
     }
 
     /** What is left of [hourlyMs] at [now]: the whole of it at most, below zero after a run that outlasted it. */
@@ -49,8 +58,9 @@ class PhoneTime(past: List<JobRecord> = emptyList()) {
     }
 
     private companion object {
-        /** A run is never free: a stream of one-token pings throws away other clients' caches. */
+        /** A run that had the phone to itself is never free: a stream of one-token pings throws away other clients' caches. */
         const val MIN_CHARGE_MS = 1_000L
+        const val TOGETHER_MS = 10_000L
 
         // shortcut: a run older than this no longer counts, enough for the longest request the
         // settings allow (2 hours) on a limit of 5 minutes an hour; raise it with either.

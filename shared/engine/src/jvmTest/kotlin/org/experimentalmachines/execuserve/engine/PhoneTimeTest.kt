@@ -34,6 +34,14 @@ class PhoneTimeTest {
         laneExecutor.shutdownNow()
     }
 
+    @Test
+    fun smallSharedChargesRefillFromWhenTheyWereMade() {
+        val time = PhoneTime()
+        // A tenth of the time for an hour, on a limit of a tenth: what is used refills as it goes.
+        for (second in 0L until 3_600) time.charge("a", second * 1_000, 100, shared = true)
+        assertTrue(time.leftMs("a", 6 * minute, 3_600_000) >= 6 * minute - 2_000, "left ${time.leftMs("a", 6 * minute, 3_600_000)}")
+    }
+
     private fun entry(id: String) = ModelEntry(id, ModelFiles("/$id.pte", "/$id.json"), family = "lfm2.5", contextLength = 4096)
 
     private fun engine(runtime: FakeRuntime, config: EngineConfig = EngineConfig(), past: List<JobRecord> = emptyList()) =

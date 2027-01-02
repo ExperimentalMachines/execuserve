@@ -85,8 +85,9 @@ sealed interface JobEvent {
     data class Delta(val content: String, val reasoning: String) : JobEvent
 
     /**
-     * How far the prompt has been read, sent only when the request asked. In characters,
-     * which are exact; tokens are known only when the last runtime call reports them.
+     * How far the prompt has been read, sent only when the request asked. In characters: a
+     * model that holds one conversation tells its tokens only at the end, and for one that
+     * serves many, which counts tokens, this is their share of the text.
      */
     data class Progress(val processedChars: Int, val totalChars: Int, val cachedTokens: Int, val elapsedMs: Long) : JobEvent
 
@@ -130,7 +131,10 @@ internal data class PreparedPrompt(
     val verbatimMessages: List<ChatMessage>? = null,
     val thinking: Boolean = false,
     val bos: String = "",
-)
+) {
+    /** What it holds in memory: both ways the conversation is written. */
+    val chars: Int get() = text.length + (verbatim?.length ?: 0)
+}
 
 /**
  * One accepted request, as the caller holds it.
@@ -160,6 +164,12 @@ class Job internal constructor(
 
     @Volatile
     internal var startedAtMs: Long = 0
+
+    /** Opening the model for this request, when it had to be. */
+    internal var loadMs: Long = 0
+
+    /** Its part of the phone's time, when it shared steps with others. */
+    internal var phoneMs: Long? = null
 
     /** Ends the job early. Safe from any thread; the lane notices within a token or a piece. */
     fun cancel(kind: FailureKind = FailureKind.CANCELLED) {

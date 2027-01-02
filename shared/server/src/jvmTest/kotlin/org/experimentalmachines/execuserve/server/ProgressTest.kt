@@ -24,10 +24,12 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.experimentalmachines.execuserve.engine.Engine
 import org.experimentalmachines.execuserve.engine.FailureKind
+import org.experimentalmachines.execuserve.engine.LlmRuntime
 import org.experimentalmachines.execuserve.engine.ModelEntry
 import org.experimentalmachines.execuserve.engine.ModelFiles
 import org.experimentalmachines.execuserve.engine.StaticModelSource
 import org.experimentalmachines.execuserve.testing.FakeRuntime
+import org.experimentalmachines.execuserve.testing.FakeSharedRuntime
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -50,13 +52,14 @@ class ProgressTest {
         lane.shutdownNow()
     }
 
-    private fun stream(returnProgress: Boolean): List<String> {
+    // Small runtime calls, so a long prompt is read in many chunks.
+    // Ensure the response starts while prefill is still running: an asynchronous
+    // body writer must not be mistaken for a client leaving the request handler.
+    private fun slowReader() = FakeRuntime(prefillLength = 64).apply { prefillDelayPerCharMs = 0.2 }
+
+    private fun stream(returnProgress: Boolean, runtime: LlmRuntime = slowReader()): List<String> {
         var lines = emptyList<String>()
         testApplication {
-            // Small runtime calls, so a long prompt is read in many chunks.
-            // Ensure the response starts while prefill is still running: an asynchronous
-            // body writer must not be mistaken for a client leaving the request handler.
-            val runtime = FakeRuntime(prefillLength = 64).apply { prefillDelayPerCharMs = 0.2 }
             val models = listOf(ModelEntry("lfm", ModelFiles("/m/l.pte", "/m/l.json"), "lfm2.5", 1, 4096))
             val engine = Engine(runtime, StaticModelSource(models), lane.asCoroutineDispatcher(), scope).also { it.start() }
             application { execuServe(ServerContext(engine, ServerSettings(), StaticKeys(listOf(key)), { emptySet() }, "test", { 0 })) }
@@ -74,8 +77,13 @@ class ProgressTest {
     }
 
     @Test
-    fun progressComesBeforeTheReplyAndGrows() {
-        val lines = stream(returnProgress = true)
+    fun progressComesBeforeTheReplyAndGrows() = progressGrowsBeforeTheReply(slowReader())
+
+    @Test
+    fun aModelThatServesManySaysItToo() = progressGrowsBeforeTheReply(FakeSharedRuntime(tokensAtOnce = 64, onStep = { Thread.sleep(5) }) { "Hello world" })
+
+    private fun progressGrowsBeforeTheReply(runtime: LlmRuntime) {
+        val lines = stream(returnProgress = true, runtime)
         val progress = lines.map { Json.parseToJsonElement(it.removePrefix("data: ")).jsonObject }.mapNotNull { it["prompt_progress"]?.jsonObject }
         assertTrue(progress.size > 2, "one per chunk read: $progress")
         val processed = progress.map { it["processed"]!!.jsonPrimitive.content.toInt() }
